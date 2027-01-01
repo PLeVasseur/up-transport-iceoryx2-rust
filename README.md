@@ -9,9 +9,8 @@ Safety-only Eclipse uProtocol shared-memory transport binding over exact-pinned 
 
 - `UNPROVED_IN_AENEAS`: No Lean 4 or Aeneas proofs cover `up-transport-iceoryx2` or upstream `iceoryx2 = "=0.11.0"`.
 - Independent physical sample return is unverified and unsupported on stock `iceoryx2 0.11.0`: dropping `ReceivedSample` calls stock `iceoryx2::sample::Sample::drop` (`release_offset`), which can skip a stale connection or log a full return queue without returning an error to the caller. Routes requiring proven independent return completion must be refused until exact build and design evidence exists.
-- Bare-metal ELF, QEMU, Kani, Miri, ASan/TSan, and remote GitHub Actions CI runs have not been executed on this crate.
+- Bare-metal ELF, QEMU, Kani, Miri, and ASan/TSan have not been executed on this crate (Linux x86_64 hosted GitHub Actions CI runs `fmt`, `check --no-default-features`, `clippy`, unit tests, multi-process SHM smoke tests, `cargo-deny`, and REUSE).
 - `up-transport-iceoryx2` is verified only on Linux x86_64 POSIX shared memory (`x86_64-unknown-linux-gnu`); `aarch64-unknown-linux-gnu`, QNX, and non-POSIX targets are unverified.
-- `up boundary` (from the host verification harness) currently expects a `dual-workspace` layout with `rust-version = "1.88"` and zero external deps for `up-transport-iceoryx2-rust`; its profile registry has not yet been updated for the safety-only `safety-bindings/` exception (`rust-version = "1.89"`, exact-pinned `iceoryx2 = "=0.11.0"`).
 
 ## Architecture and Layout
 
