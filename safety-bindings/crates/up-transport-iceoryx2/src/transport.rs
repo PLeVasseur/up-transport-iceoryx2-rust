@@ -50,6 +50,7 @@ const _: () = {
     assert!(WORD_BYTES.is_power_of_two());
     assert!(WORD_BYTES == WORD_ALIGN);
     assert!((1usize << WORD_SHIFT) == WORD_BYTES);
+    assert!(crate::header::HEADER_SIZE <= MAX_LAYOUT_SIZE);
 };
 
 /// Overwrites `len` contiguous bytes starting at `ptr` with `0u8` using aligned `usize`-wide
@@ -400,24 +401,38 @@ pub struct RouteLimits {
 }
 
 impl RouteLimits {
-    /// Returns the worst-case byte-region extent (`align_up(max_metadata_len, payload_alignment)
-    /// + max_payload_len`) without overflowing `usize`, `isize::MAX`, or `u64`.
+    /// Returns the mandatory profile enclosing byte-region ceiling
+    /// (`max_metadata_len + max_payload_len + payload_alignment - 1`, matching `profileLimits`
+    /// and `representable` in `UPProtocol.Spec.Profile.Transport.Iceoryx2`) without overflowing
+    /// `usize`, `isize::MAX`, or `u64`.
+    ///
+    /// Returns `None` if `max_metadata_len == 0`, `payload_alignment` is not a power of two within
+    /// target alignment bounds, `max_metadata_len` or `max_payload_len` exceeds `isize::MAX`,
+    /// `max_metadata_len + max_payload_len + payload_alignment` overflows `usize` or `u64`, or the
+    /// resulting ceiling exceeds `isize::MAX`.
     #[must_use]
     pub fn max_frame_bytes_checked(&self) -> Option<usize> {
-        if !self.payload_alignment.is_power_of_two() || self.payload_alignment > ALIGNMENT_MAX {
+        if self.max_metadata_len == 0
+            || !self.payload_alignment.is_power_of_two()
+            || self.max_metadata_len > MAX_LAYOUT_SIZE
+            || self.max_payload_len > MAX_LAYOUT_SIZE
+            || self.payload_alignment > ALIGNMENT_MAX
+        {
             return None;
         }
-        let max_offset = checked_align_up(self.max_metadata_len, self.payload_alignment)?;
-        let total = max_offset.checked_add(self.max_payload_len)?;
-        if total > MAX_LAYOUT_SIZE {
+        let sum = self.max_metadata_len.checked_add(self.max_payload_len)?;
+        let sum_plus_align = sum.checked_add(self.payload_alignment)?;
+        let max_frame = sum.checked_add(self.payload_alignment - 1)?;
+        if max_frame > MAX_LAYOUT_SIZE {
             return None;
         }
         let _ = u64::try_from(self.max_metadata_len).ok()?;
-        let _ = u64::try_from(max_offset).ok()?;
         let _ = u64::try_from(self.max_payload_len).ok()?;
-        let _ = u64::try_from(total).ok()?;
         let _ = u64::try_from(self.payload_alignment).ok()?;
-        Some(total)
+        let _ = u64::try_from(sum).ok()?;
+        let _ = u64::try_from(sum_plus_align).ok()?;
+        let _ = u64::try_from(max_frame).ok()?;
+        Some(max_frame)
     }
 
     /// Validates that route limits are well-formed, enforce non-empty metadata (`v0`), fit wire
@@ -1218,6 +1233,7 @@ mod tests {
             max_payload_len: 16,
             payload_alignment: 1,
         };
+        assert_eq!(zero_meta.max_frame_bytes_checked(), None);
         assert!(matches!(
             zero_meta.validate(),
             Err(TransportError::InvalidConfig(_))
@@ -1229,15 +1245,51 @@ mod tests {
             Err(TransportError::InvalidConfig(_))
         ));
 
-        // Default serialized route uses payload_alignment = 1 so odd metadata needs zero gap.
+        // Default serialized route uses payload_alignment = 1 (`M + P + 1 - 1 = M + P`).
         let default_cfg = ShmServiceConfig::new("uprotocol/v0/default", 51, 96);
         assert_eq!(default_cfg.limits.payload_alignment, 1);
         assert_eq!(default_cfg.limits.max_frame_bytes_checked(), Some(147));
 
-        // Aligned route accounts for worst-case alignment gap (`align_up(5, 16) + 6 = 22`).
+        // Aligned routes enforce the Lean `profileLimits` enclosing ceiling `M + P + A - 1`.
         let aligned_cfg =
             ShmServiceConfig::new("uprotocol/v0/aligned", 5, 6).with_payload_alignment(16);
-        assert_eq!(aligned_cfg.limits.max_frame_bytes_checked(), Some(22));
+        assert_eq!(aligned_cfg.limits.max_frame_bytes_checked(), Some(26));
+
+        let larger_aligned_cfg =
+            ShmServiceConfig::new("uprotocol/v0/aligned64", 64, 256).with_payload_alignment(16);
+        assert_eq!(
+            larger_aligned_cfg.limits.max_frame_bytes_checked(),
+            Some(335)
+        );
+
+        // `OBJECT_MAX` (`isize::MAX`) and `sum + A` representability edge cases.
+        let at_object_max = RouteLimits {
+            max_metadata_len: MAX_LAYOUT_SIZE,
+            max_payload_len: 0,
+            payload_alignment: 1,
+        };
+        assert_eq!(
+            at_object_max.max_frame_bytes_checked(),
+            Some(MAX_LAYOUT_SIZE)
+        );
+        let over_object_max_align = RouteLimits {
+            max_metadata_len: MAX_LAYOUT_SIZE,
+            max_payload_len: 0,
+            payload_alignment: 2,
+        };
+        assert_eq!(over_object_max_align.max_frame_bytes_checked(), None);
+        let over_object_max_meta = RouteLimits {
+            max_metadata_len: MAX_LAYOUT_SIZE.saturating_add(1),
+            max_payload_len: 0,
+            payload_alignment: 1,
+        };
+        assert_eq!(over_object_max_meta.max_frame_bytes_checked(), None);
+        let over_object_max_payload = RouteLimits {
+            max_metadata_len: 1,
+            max_payload_len: MAX_LAYOUT_SIZE,
+            payload_alignment: 1,
+        };
+        assert_eq!(over_object_max_payload.max_frame_bytes_checked(), None);
     }
 
     #[test]
@@ -1726,14 +1778,55 @@ mod tests {
     ) -> Result<(), TransportError> {
         use iceoryx2::prelude::ZeroCopySend;
 
-        // SAFETY: Test-only `#[repr(C)]` POD struct matching the retired `.v1` (`UPS1`) type name
-        // to prove `iceoryx2 0.11.0` rejects incompatible peers at service open time.
+        // SAFETY: Test-only `#[repr(C)]` POD control struct with the exact `.v0` type name,
+        // 40-byte size, and 8-byte alignment, proving our raw service builder attributes match
+        // `open_service` when `type_name` is `.v0`.
+        #[allow(unsafe_code)]
+        #[repr(C)]
+        #[derive(Debug, Clone, Copy, Default, ZeroCopySend)]
+        #[type_name("uprotocol.shm.UProtocolShmHeader.v0")]
+        struct ControlV0Header {
+            raw: [u64; 5],
+        }
+
+        // SAFETY: Test-only `#[repr(C)]` POD struct identical to `ControlV0Header` except for the
+        // retired `.v1` type name, isolating type-name mismatch refusal in `iceoryx2 0.11.0`.
         #[allow(unsafe_code)]
         #[repr(C)]
         #[derive(Debug, Clone, Copy, Default, ZeroCopySend)]
         #[type_name("uprotocol.shm.UProtocolShmHeader.v1")]
         struct LegacyV1Header {
             raw: [u64; 5],
+        }
+
+        const _: () = assert!(
+            core::mem::size_of::<ControlV0Header>() == crate::header::HEADER_SIZE
+                && core::mem::align_of::<ControlV0Header>() == crate::header::HEADER_ALIGN
+                && core::mem::size_of::<LegacyV1Header>() == crate::header::HEADER_SIZE
+                && core::mem::align_of::<LegacyV1Header>() == crate::header::HEADER_ALIGN
+        );
+
+        fn create_matching_raw_service<H: ZeroCopySend + fmt::Debug>(
+            raw_node: &Node<ipc::Service>,
+            cfg: &ShmServiceConfig<'_>,
+        ) -> Result<PortFactory<ipc::Service, [u8], H>, TransportError> {
+            let service_name = ServiceName::new(cfg.service_name)
+                .map_err(|_| TransportError::InvalidServiceName)?;
+            let alignment = Alignment::new(cfg.limits.payload_alignment)
+                .ok_or(TransportError::InvalidConfig("alignment setup failed"))?;
+            raw_node
+                .service_builder(&service_name)
+                .publish_subscribe::<[u8]>()
+                .user_header::<H>()
+                .payload_alignment(alignment)
+                .max_publishers(cfg.max_publishers)
+                .max_subscribers(cfg.max_subscribers)
+                .subscriber_max_buffer_size(cfg.subscriber_max_buffer_size)
+                .subscriber_max_borrowed_samples(cfg.subscriber_max_borrowed_samples)
+                .history_size(0)
+                .enable_safe_overflow(cfg.enable_safe_overflow)
+                .create()
+                .map_err(|_| TransportError::ServiceOpenOrCreateFailed)
         }
 
         let root = temp_root("v0-interop");
@@ -1748,24 +1841,31 @@ mod tests {
                 .create::<ipc::Service>()
                 .map_err(|_| TransportError::NodeCreateFailed)?;
 
-            // 1. Legacy `.v1` service MUST be rejected by both `v0` publisher and subscriber.
-            let v1_name = "uprotocol/v0/unit/legacy_v1_peer";
-            let raw_v1_name =
-                ServiceName::new(v1_name).map_err(|_| TransportError::InvalidServiceName)?;
-            let _v1_svc = raw_node
-                .service_builder(&raw_v1_name)
-                .publish_subscribe::<[u8]>()
-                .user_header::<LegacyV1Header>()
-                .create()
-                .map_err(|_| TransportError::ServiceOpenOrCreateFailed)?;
+            // 1a. Positive control: identical raw service attributes with `.v0` type name MUST
+            // allow BOTH `Iceoryx2ShmPublisher::open_or_create` and
+            // `Iceoryx2ShmSubscriber::open_or_create` to succeed.
+            let ctrl_cfg = ShmServiceConfig::new("uprotocol/v0/unit/control_v0_peer", 32, 96)
+                .with_root_path(&root)
+                .with_payload_alignment(16);
+            let _ctrl_v0_svc =
+                create_matching_raw_service::<ControlV0Header>(&raw_node, &ctrl_cfg)?;
+            let ctrl_sub = Iceoryx2ShmSubscriber::open_or_create(&ctrl_cfg)?;
+            let ctrl_pub = Iceoryx2ShmPublisher::open_or_create(&ctrl_cfg)?;
+            drop(ctrl_pub);
+            drop(ctrl_sub);
 
-            let v0_cfg = ShmServiceConfig::new(v1_name, 32, 96).with_root_path(&root);
+            // 1b. Negative test: changing ONLY `type_name` from `.v0` to `.v1` with the exact
+            // same service attributes MUST be rejected by BOTH `v0` publisher and subscriber.
+            let v1_cfg = ShmServiceConfig::new("uprotocol/v0/unit/legacy_v1_peer", 32, 96)
+                .with_root_path(&root)
+                .with_payload_alignment(16);
+            let _v1_svc = create_matching_raw_service::<LegacyV1Header>(&raw_node, &v1_cfg)?;
             assert_eq!(
-                Iceoryx2ShmPublisher::open_or_create(&v0_cfg).err(),
+                Iceoryx2ShmPublisher::open_or_create(&v1_cfg).err(),
                 Some(TransportError::ServiceOpenOrCreateFailed)
             );
             assert_eq!(
-                Iceoryx2ShmSubscriber::open_or_create(&v0_cfg).err(),
+                Iceoryx2ShmSubscriber::open_or_create(&v1_cfg).err(),
                 Some(TransportError::ServiceOpenOrCreateFailed)
             );
 
@@ -1787,7 +1887,7 @@ mod tests {
                 .map_err(|_| TransportError::ServiceOpenOrCreateFailed)?;
             let raw_pub = raw_gap_svc
                 .publisher_builder()
-                .initial_max_slice_len(320)
+                .initial_max_slice_len(335)
                 .allocation_strategy(AllocationStrategy::Static)
                 .create()
                 .map_err(|_| TransportError::PublisherCreateFailed)?;
@@ -1821,6 +1921,190 @@ mod tests {
             assert_eq!(rx.metadata(), &meta);
             assert_eq!(rx.payload(), &payload);
             assert_eq!(rx.frame_bytes().len(), 38);
+
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&root);
+        result
+    }
+
+    #[test]
+    fn profile_enclosing_ceiling_accepted_and_plus_one_rejected_over_live_shm(
+    ) -> Result<(), TransportError> {
+        let root = temp_root("enclosing-ceiling");
+        let result = (|| -> Result<(), TransportError> {
+            let mut iox_cfg = Config::default();
+            let root_path =
+                Path::new(root.as_bytes()).map_err(|_| TransportError::InvalidRootPath)?;
+            iox_cfg.global.set_root_path(&root_path);
+            let raw_node = NodeBuilder::new()
+                .config(&iox_cfg)
+                .signal_handling_mode(SignalHandlingMode::Disabled)
+                .create::<ipc::Service>()
+                .map_err(|_| TransportError::NodeCreateFailed)?;
+
+            // Route 1: (M=5, P=6, A=16) -> Lean profile ceiling M + P + A - 1 = 26.
+            let svc_small = "uprotocol/v0/unit/ceiling_5_6_16";
+            let cfg_small = ShmServiceConfig::new(svc_small, 5, 6)
+                .with_root_path(&root)
+                .with_payload_alignment(16);
+            assert_eq!(cfg_small.limits.max_frame_bytes_checked(), Some(26));
+            let sub_small = Iceoryx2ShmSubscriber::open_or_create(&cfg_small)?;
+            let mut pub_small = Iceoryx2ShmPublisher::open_or_create(&cfg_small)?;
+            assert_eq!(pub_small.max_frame_bytes, 26);
+
+            let raw_small_name =
+                ServiceName::new(svc_small).map_err(|_| TransportError::InvalidServiceName)?;
+            let raw_small_svc = raw_node
+                .service_builder(&raw_small_name)
+                .publish_subscribe::<[u8]>()
+                .user_header::<UProtocolShmHeader>()
+                .open()
+                .map_err(|_| TransportError::ServiceOpenOrCreateFailed)?;
+            let raw_small_pub = raw_small_svc
+                .publisher_builder()
+                .initial_max_slice_len(27)
+                .allocation_strategy(AllocationStrategy::Static)
+                .create()
+                .map_err(|_| TransportError::PublisherCreateFailed)?;
+            raw_small_pub
+                .update_connections()
+                .map_err(|_| TransportError::ConnectionUpdateFailed)?;
+            pub_small.update_connections()?;
+            sub_small.update_connections()?;
+
+            let meta_small = [0x4Du8, 0x45, 0x54, 0x41, 0x05];
+            let payload_small = [0xDEu8, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE];
+
+            // Valid 26-byte slice (meta=5, offset=16, payload=6, tail=4) MUST be accepted.
+            let mut ok_26 = raw_small_pub
+                .loan_slice(26)
+                .map_err(|_| TransportError::LoanFailed)?;
+            let dst_26 = ok_26.payload_mut();
+            dst_26.fill(0);
+            if let Some(m) = dst_26.get_mut(..5) {
+                m.copy_from_slice(&meta_small);
+            }
+            if let Some(p) = dst_26.get_mut(16..22) {
+                p.copy_from_slice(&payload_small);
+            }
+            *ok_26.user_header_mut() = UProtocolShmHeader::new(5, 16, 6, 16);
+            assert_eq!(ok_26.send().map_err(|_| TransportError::SendFailed)?, 1);
+
+            let rx_26 = sub_small.receive()?.ok_or(TransportError::ReceiveFailed)?;
+            assert_eq!(rx_26.header(), &UProtocolShmHeader::new(5, 16, 6, 16));
+            assert_eq!(rx_26.metadata(), &meta_small);
+            assert_eq!(rx_26.payload(), &payload_small);
+            assert_eq!(rx_26.frame_bytes().len(), 22);
+            assert!(rx_26.payload().as_ptr().addr().is_multiple_of(16));
+
+            // 27-byte slice exceeds M + P + A - 1 = 26 and MUST be rejected with SliceExceedsRouteMax.
+            let mut bad_27 = raw_small_pub
+                .loan_slice(27)
+                .map_err(|_| TransportError::LoanFailed)?;
+            let dst_27 = bad_27.payload_mut();
+            dst_27.fill(0);
+            if let Some(m) = dst_27.get_mut(..5) {
+                m.copy_from_slice(&meta_small);
+            }
+            if let Some(p) = dst_27.get_mut(16..22) {
+                p.copy_from_slice(&payload_small);
+            }
+            *bad_27.user_header_mut() = UProtocolShmHeader::new(5, 16, 6, 16);
+            assert_eq!(bad_27.send().map_err(|_| TransportError::SendFailed)?, 1);
+
+            assert_eq!(
+                sub_small.receive().err(),
+                Some(TransportError::InvalidFrame(
+                    FrameError::SliceExceedsRouteMax {
+                        slice_len: 27,
+                        max_frame_bytes: 26,
+                    }
+                ))
+            );
+
+            // Standard publisher on (M=5, P=6, A=16) with max_frame_bytes = 26 still delivers cleanly.
+            let receipt_small = pub_small.publish(&meta_small, &payload_small)?;
+            assert_eq!(receipt_small.delivered_subscribers, 1);
+            let rx_pub = sub_small.receive()?.ok_or(TransportError::ReceiveFailed)?;
+            assert_eq!(rx_pub.metadata(), &meta_small);
+            assert_eq!(rx_pub.payload(), &payload_small);
+
+            // Route 2: (M=64, P=256, A=16) -> Lean profile ceiling M + P + A - 1 = 335.
+            let svc_large = "uprotocol/v0/unit/ceiling_64_256_16";
+            let cfg_large = ShmServiceConfig::new(svc_large, 64, 256)
+                .with_root_path(&root)
+                .with_payload_alignment(16);
+            assert_eq!(cfg_large.limits.max_frame_bytes_checked(), Some(335));
+            let sub_large = Iceoryx2ShmSubscriber::open_or_create(&cfg_large)?;
+
+            let raw_large_name =
+                ServiceName::new(svc_large).map_err(|_| TransportError::InvalidServiceName)?;
+            let raw_large_svc = raw_node
+                .service_builder(&raw_large_name)
+                .publish_subscribe::<[u8]>()
+                .user_header::<UProtocolShmHeader>()
+                .open()
+                .map_err(|_| TransportError::ServiceOpenOrCreateFailed)?;
+            let raw_large_pub = raw_large_svc
+                .publisher_builder()
+                .initial_max_slice_len(336)
+                .allocation_strategy(AllocationStrategy::Static)
+                .create()
+                .map_err(|_| TransportError::PublisherCreateFailed)?;
+            raw_large_pub
+                .update_connections()
+                .map_err(|_| TransportError::ConnectionUpdateFailed)?;
+            sub_large.update_connections()?;
+
+            let meta_large = [0x3Au8; 64];
+            let payload_large = [0x5Cu8; 256];
+
+            // Valid 335-byte slice (meta=64, offset=64, payload=256, tail=15) MUST be accepted.
+            let mut ok_335 = raw_large_pub
+                .loan_slice(335)
+                .map_err(|_| TransportError::LoanFailed)?;
+            let dst_335 = ok_335.payload_mut();
+            dst_335.fill(0);
+            if let Some(m) = dst_335.get_mut(..64) {
+                m.copy_from_slice(&meta_large);
+            }
+            if let Some(p) = dst_335.get_mut(64..320) {
+                p.copy_from_slice(&payload_large);
+            }
+            *ok_335.user_header_mut() = UProtocolShmHeader::new(64, 64, 256, 16);
+            assert_eq!(ok_335.send().map_err(|_| TransportError::SendFailed)?, 1);
+
+            let rx_335 = sub_large.receive()?.ok_or(TransportError::ReceiveFailed)?;
+            assert_eq!(rx_335.metadata(), &meta_large);
+            assert_eq!(rx_335.payload(), &payload_large);
+            assert_eq!(rx_335.frame_bytes().len(), 320);
+
+            // 336-byte slice exceeds M + P + A - 1 = 335 and MUST be rejected with SliceExceedsRouteMax.
+            let mut bad_336 = raw_large_pub
+                .loan_slice(336)
+                .map_err(|_| TransportError::LoanFailed)?;
+            let dst_336 = bad_336.payload_mut();
+            dst_336.fill(0);
+            if let Some(m) = dst_336.get_mut(..64) {
+                m.copy_from_slice(&meta_large);
+            }
+            if let Some(p) = dst_336.get_mut(64..320) {
+                p.copy_from_slice(&payload_large);
+            }
+            *bad_336.user_header_mut() = UProtocolShmHeader::new(64, 64, 256, 16);
+            assert_eq!(bad_336.send().map_err(|_| TransportError::SendFailed)?, 1);
+
+            assert_eq!(
+                sub_large.receive().err(),
+                Some(TransportError::InvalidFrame(
+                    FrameError::SliceExceedsRouteMax {
+                        slice_len: 336,
+                        max_frame_bytes: 335,
+                    }
+                ))
+            );
 
             Ok(())
         })();

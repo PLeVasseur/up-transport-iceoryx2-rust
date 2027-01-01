@@ -22,12 +22,12 @@ use iceoryx2::config::Config;
 use iceoryx2::node::NodeBuilder;
 use iceoryx2::port::update_connections::UpdateConnections;
 use iceoryx2::prelude::{
-    Alignment, AllocationStrategy, Path as IoxPath, SemanticString, ServiceName,
+    Alignment, AllocationStrategy, Path as IoxPath, PortFactory as _, SemanticString, ServiceName,
     SignalHandlingMode, ZeroCopySend, ipc,
 };
 use up_transport_iceoryx2::{
-    FrameError, Iceoryx2ShmPublisher, Iceoryx2ShmSubscriber, ShmServiceConfig, TransportError,
-    UProtocolShmHeader,
+    FrameError, Iceoryx2ShmPublisher, Iceoryx2ShmSubscriber, RouteLimits, ShmServiceConfig,
+    TransportError, UProtocolShmHeader,
 };
 
 const DEFAULT_META_LEN: usize = 32;
@@ -382,6 +382,48 @@ fn cmd_sub(args: &[String]) -> Result<(), String> {
     outcome
 }
 
+fn validate_faulty_pub_segment_bounds(
+    payload_alignment: usize,
+    max_frame_bytes: usize,
+    max_subscribers: usize,
+    subscriber_max_buffer_size: usize,
+    subscriber_max_borrowed_samples: usize,
+    history_size: usize,
+    max_loaned_samples: usize,
+) -> Result<(), String> {
+    const MAX_LAYOUT_SIZE: usize = isize::MAX.unsigned_abs();
+    const STORAGE_HEADROOM: usize = 4096;
+
+    let per_subscriber = subscriber_max_buffer_size
+        .checked_add(subscriber_max_borrowed_samples)
+        .ok_or("faulty-pub static sample count overflow")?;
+    let sample_count = max_subscribers
+        .checked_mul(per_subscriber)
+        .and_then(|n| n.checked_add(history_size))
+        .and_then(|n| n.checked_add(max_loaned_samples))
+        .ok_or("faulty-pub static sample count overflow")?;
+    if sample_count == 0 {
+        return Err("faulty-pub static sample count must be non-zero".to_string());
+    }
+
+    let payload_bytes = max_frame_bytes
+        .checked_mul(payload_alignment)
+        .ok_or("faulty-pub chunk payload size overflow")?;
+    let chunk_upper_bound = payload_bytes
+        .checked_add(core::mem::size_of::<FaultyPeerHeader>())
+        .and_then(|n| n.checked_add(payload_alignment))
+        .and_then(|n| n.checked_add(STORAGE_HEADROOM))
+        .ok_or("faulty-pub chunk layout size overflow")?;
+    let segment_upper_bound = chunk_upper_bound
+        .checked_mul(sample_count)
+        .and_then(|n| n.checked_add(STORAGE_HEADROOM))
+        .ok_or("faulty-pub static segment size overflow")?;
+    if segment_upper_bound > MAX_LAYOUT_SIZE {
+        return Err("faulty-pub static segment size exceeds maximum Layout bounds".to_string());
+    }
+    Ok(())
+}
+
 fn cmd_faulty_pub(args: &[String]) -> Result<(), String> {
     let root = parse_flag_value(args, "--root")?.ok_or("--root required")?;
     let service_name_str = parse_flag_value(args, "--service")?.ok_or("--service required")?;
@@ -392,17 +434,29 @@ fn cmd_faulty_pub(args: &[String]) -> Result<(), String> {
     let wait_ready = parse_flag_values(args, "--wait-ready")?;
     let wait_done = parse_flag_values(args, "--wait-done")?;
 
+    let cfg = ShmServiceConfig::new(service_name_str, max_meta, max_payload)
+        .with_root_path(root)
+        .with_payload_alignment(alignment_val);
+    if cfg.service_name.is_empty() {
+        return Err("faulty-pub service_name must not be empty".to_string());
+    }
+    let max_frame_bytes = cfg
+        .limits
+        .validate()
+        .map_err(|e| format!("faulty-pub invalid route limits: {e}"))?;
+    validate_faulty_pub_segment_bounds(
+        cfg.limits.payload_alignment,
+        max_frame_bytes,
+        cfg.max_subscribers,
+        cfg.subscriber_max_buffer_size,
+        cfg.subscriber_max_borrowed_samples,
+        0,
+        cfg.max_loaned_samples,
+    )?;
+
     if !wait_ready.is_empty() {
         wait_for_files(&wait_ready, timeout_ms)?;
     }
-
-    let aligned_meta = max_meta
-        .checked_add(alignment_val.saturating_sub(1))
-        .ok_or("aligned max_meta overflow")?
-        & !alignment_val.saturating_sub(1);
-    let max_frame_bytes = aligned_meta
-        .checked_add(max_payload)
-        .ok_or("max frame bytes overflow")?;
 
     let mut iox_cfg = Config::default();
     let root_path = IoxPath::new(root.as_bytes()).map_err(|e| format!("bad root path: {e:?}"))?;
@@ -415,27 +469,51 @@ fn cmd_faulty_pub(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("faulty-pub node create: {e:?}"))?;
 
     let service_name =
-        ServiceName::new(service_name_str).map_err(|e| format!("bad service name: {e:?}"))?;
-    let alignment = Alignment::new(alignment_val).ok_or("invalid alignment")?;
+        ServiceName::new(cfg.service_name).map_err(|e| format!("bad service name: {e:?}"))?;
+    let alignment = Alignment::new(cfg.limits.payload_alignment).ok_or("invalid alignment")?;
 
     let service = node
         .service_builder(&service_name)
         .publish_subscribe::<[u8]>()
         .user_header::<FaultyPeerHeader>()
         .payload_alignment(alignment)
-        .max_publishers(4)
-        .max_subscribers(8)
-        .subscriber_max_buffer_size(16)
-        .subscriber_max_borrowed_samples(4)
-        .enable_safe_overflow(false)
+        .max_publishers(cfg.max_publishers)
+        .max_subscribers(cfg.max_subscribers)
+        .subscriber_max_buffer_size(cfg.subscriber_max_buffer_size)
+        .subscriber_max_borrowed_samples(cfg.subscriber_max_borrowed_samples)
+        .enable_safe_overflow(cfg.enable_safe_overflow)
         .open_or_create()
         .map_err(|e| format!("faulty-pub service open: {e:?}"))?;
+
+    let static_cfg = service.static_config();
+    let effective_align = static_cfg.message_type_details().payload.alignment();
+    if effective_align < cfg.limits.payload_alignment {
+        return Err(
+            "faulty-pub existing service payload_alignment is smaller than requested".to_string(),
+        );
+    }
+    let effective_limits = RouteLimits {
+        payload_alignment: effective_align,
+        ..cfg.limits
+    };
+    let _ = effective_limits
+        .validate()
+        .map_err(|e| format!("faulty-pub invalid effective service alignment: {e}"))?;
+    validate_faulty_pub_segment_bounds(
+        effective_align,
+        max_frame_bytes,
+        static_cfg.max_subscribers(),
+        static_cfg.subscriber_max_buffer_size(),
+        static_cfg.subscriber_max_borrowed_samples(),
+        static_cfg.history_size(),
+        cfg.max_loaned_samples,
+    )?;
 
     let publisher = service
         .publisher_builder()
         .initial_max_slice_len(max_frame_bytes)
         .allocation_strategy(AllocationStrategy::Static)
-        .max_loaned_samples(4)
+        .max_loaned_samples(cfg.max_loaned_samples)
         .create()
         .map_err(|e| format!("faulty-pub publisher create: {e:?}"))?;
     publisher

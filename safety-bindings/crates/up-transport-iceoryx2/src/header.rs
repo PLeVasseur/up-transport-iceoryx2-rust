@@ -732,18 +732,19 @@ mod tests {
         big_meta.metadata_len = 5;
         big_meta.payload_len = 257;
         assert_eq!(
-            big_meta.validate_layout(320, &limits),
+            big_meta.validate_layout(335, &limits),
             Err(FrameError::PayloadExceedsMax {
                 payload_len: 257,
                 max_payload_len: 256,
             })
         );
 
+        assert!(valid.validate_layout(335, &limits).is_ok());
         assert_eq!(
-            valid.validate_layout(321, &limits),
+            valid.validate_layout(336, &limits),
             Err(FrameError::SliceExceedsRouteMax {
-                slice_len: 321,
-                max_frame_bytes: 320,
+                slice_len: 336,
+                max_frame_bytes: 335,
             })
         );
         assert_eq!(
@@ -819,6 +820,122 @@ mod tests {
         // Tail bytes (`slice_len > payload_end`) are permitted and ignored.
         let layout_with_tail = valid.validate_layout(40, &limits)?;
         assert_eq!(layout_with_tail.payload_end, 22);
+
+        Ok(())
+    }
+
+    #[test]
+    fn profile_enclosing_ceiling_matches_lean_m_plus_p_plus_a_minus_1() -> Result<(), FrameError> {
+        // Route (M=5, P=6, A=16) -> Lean `profileLimits` ceiling = 5 + 6 + 16 - 1 = 26.
+        let limits_small = RouteLimits {
+            max_metadata_len: 5,
+            max_payload_len: 6,
+            payload_alignment: 16,
+        };
+        assert_eq!(limits_small.max_frame_bytes_checked(), Some(26));
+
+        // Aligned base (0x2000), offset=16, payload=6, tail=4 => slice_len=26 accepted; 27 rejected.
+        let hdr_16 = UProtocolShmHeader::new(5, 16, 6, 16);
+        let layout_16 = hdr_16.validate_mapped_layout(0x1000, 0x2000, 26, &limits_small)?;
+        assert_eq!(
+            layout_16,
+            ValidatedFrameLayout {
+                metadata_len: 5,
+                payload_offset: 16,
+                payload_len: 6,
+                alignment: 16,
+                payload_end: 22,
+            }
+        );
+        assert!(hdr_16.validate_layout(26, &limits_small).is_ok());
+        assert_eq!(
+            hdr_16.validate_mapped_layout(0x1000, 0x2000, 27, &limits_small),
+            Err(FrameError::SliceExceedsRouteMax {
+                slice_len: 27,
+                max_frame_bytes: 26,
+            })
+        );
+        assert_eq!(
+            hdr_16.validate_layout(27, &limits_small),
+            Err(FrameError::SliceExceedsRouteMax {
+                slice_len: 27,
+                max_frame_bytes: 26,
+            })
+        );
+
+        // Worst-case unaligned base (0x200C + 20 == 0x2020, 16-aligned), gap=15 (A - 1),
+        // offset=20, payload=6 => slice_len=26 accepted; 27 rejected.
+        let hdr_20 = UProtocolShmHeader::new(5, 20, 6, 16);
+        let layout_20 = hdr_20.validate_mapped_layout(0x1000, 0x200C, 26, &limits_small)?;
+        assert_eq!(
+            layout_20,
+            ValidatedFrameLayout {
+                metadata_len: 5,
+                payload_offset: 20,
+                payload_len: 6,
+                alignment: 16,
+                payload_end: 26,
+            }
+        );
+        assert_eq!(
+            hdr_20.validate_mapped_layout(0x1000, 0x200C, 27, &limits_small),
+            Err(FrameError::SliceExceedsRouteMax {
+                slice_len: 27,
+                max_frame_bytes: 26,
+            })
+        );
+
+        // Route (M=64, P=256, A=16) -> Lean `profileLimits` ceiling = 64 + 256 + 16 - 1 = 335.
+        let limits_large = limits_align_16();
+        assert_eq!(limits_large.max_frame_bytes_checked(), Some(335));
+
+        // Aligned base (0x2000), meta=64, offset=64, payload=256, tail=15 => slice_len=335 accepted;
+        // slice_len=336 rejected.
+        let hdr_64 = UProtocolShmHeader::new(64, 64, 256, 16);
+        let layout_64 = hdr_64.validate_mapped_layout(0x1000, 0x2000, 335, &limits_large)?;
+        assert_eq!(layout_64.payload_end, 320);
+        assert!(hdr_64.validate_layout(335, &limits_large).is_ok());
+        assert_eq!(
+            hdr_64.validate_layout(336, &limits_large),
+            Err(FrameError::SliceExceedsRouteMax {
+                slice_len: 336,
+                max_frame_bytes: 335,
+            })
+        );
+
+        // Worst-case unaligned base (0x2001 + 79 == 0x2050, 16-aligned), gap=15 (A - 1),
+        // offset=79, payload=256 => slice_len=335 accepted; 336 rejected.
+        let hdr_79 = UProtocolShmHeader::new(64, 79, 256, 16);
+        let layout_79 = hdr_79.validate_mapped_layout(0x1000, 0x2001, 335, &limits_large)?;
+        assert_eq!(
+            layout_79,
+            ValidatedFrameLayout {
+                metadata_len: 64,
+                payload_offset: 79,
+                payload_len: 256,
+                alignment: 16,
+                payload_end: 335,
+            }
+        );
+        assert_eq!(
+            hdr_79.validate_mapped_layout(0x1000, 0x2001, 336, &limits_large),
+            Err(FrameError::SliceExceedsRouteMax {
+                slice_len: 336,
+                max_frame_bytes: 335,
+            })
+        );
+
+        // Zero max_metadata_len is incoherent under mandatory `v0` profile limits.
+        let zero_meta_limits = RouteLimits {
+            max_metadata_len: 0,
+            max_payload_len: 256,
+            payload_alignment: 16,
+        };
+        assert_eq!(zero_meta_limits.max_frame_bytes_checked(), None);
+        assert_eq!(
+            hdr_16.validate_layout(22, &zero_meta_limits),
+            Err(FrameError::WidthExceeded)
+        );
 
         Ok(())
     }

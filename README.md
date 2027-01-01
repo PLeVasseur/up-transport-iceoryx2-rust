@@ -10,7 +10,7 @@ Safety-only Eclipse uProtocol shared-memory transport binding over exact-pinned 
 - `UNPROVED_IN_AENEAS`: No Lean 4 or Aeneas proofs cover `up-transport-iceoryx2` or upstream `iceoryx2 = "=0.11.0"`.
 - Accepted residual (`v0` header without in-hop CRC): `UProtocolShmHeader` (`v0`) carries no in-hop CRC, no encoding identifier, and no wire sequence counter. Random in-hop corruption of Plain payloads or non-source outer metadata is not detected by this SHM binding. Protected routes rely on E2E Profile 1 CRC-64/XZ over the E2E header and payload; payload encoding lives in wire metadata; sender-local monotonic sequence telemetry stays local to `Iceoryx2ShmPublisher`.
 - Independent physical sample return is unverified and unsupported on stock `iceoryx2 0.11.0`: dropping `ReceivedSample` calls stock `iceoryx2::sample::Sample::drop` (`release_offset`), which can skip a stale connection or log a full return queue without returning an error to the caller. Routes requiring proven independent return completion must be refused until exact build and design evidence exists.
-- Bare-metal ELF, QEMU, Kani, Miri, and ASan/TSan have not been executed on this crate (Linux x86_64 hosted GitHub Actions CI runs `fmt`, `check --no-default-features`, `clippy`, unit tests, multi-process SHM smoke tests, `cargo-deny`, and REUSE).
+- Bare-metal ELF, QEMU, Kani, Miri, and ASan/TSan have not been executed on this crate (Linux x86_64 hosted GitHub Actions CI runs `fmt`, `check --no-default-features` on `safety-bindings`, `check` on `shm-smoke`, `clippy`, debug and `--release` unit and multi-process SHM tests, `doc`, CLI `bench`, and `cargo deny check`).
 - `up-transport-iceoryx2` is verified only on little-endian Linux x86_64 POSIX shared memory (`x86_64-unknown-linux-gnu`); big-endian targets, `aarch64-unknown-linux-gnu`, QNX, and non-POSIX targets are unverified.
 
 ## Architecture and Layout
@@ -33,7 +33,7 @@ Safety-only Eclipse uProtocol shared-memory transport binding over exact-pinned 
 | `24..32` | 8 | `payload_len: u64` | Native-order logical payload length in bytes (`payload_offset..payload_offset + payload_len`) |
 | `32..40` | 8 | `alignment: u64` | Native-order power-of-two payload alignment in bytes (`>= 1`, `>= route payload_alignment`) |
 
-- **Receive validation order (`Iceoryx2.lean` Checks 0..7):** (0) header extent/alignment (`len == 40`, non-null 8-aligned `header_base`, no address wrap) -> (1) `version == 0` -> (2) `reserved == [0; 7]` -> (3) width / `isize::MAX` single-object & alignment ceilings -> (4) `alignment` non-zero power of two `>= route alignment` -> (5) `payload_offset >= metadata_len` -> (6) `metadata_len > 0`, route maxima, `payload_offset + payload_len <= actual_sample_payload_bytes` (checked arithmetic, tail bytes ignored), no address wrap -> (7) non-null mapped base and `(region_base + payload_offset) % alignment == 0`.
+- **Receive validation order (`Iceoryx2.lean` Checks 0..7):** (0) header extent/alignment (`len == 40`, non-null 8-aligned `header_base`, no address wrap) -> (1) `version == 0` -> (2) `reserved == [0; 7]` -> (3) width / `isize::MAX` single-object & alignment ceilings -> (4) `alignment` non-zero power of two `>= route alignment` -> (5) `payload_offset >= metadata_len` -> (6) `metadata_len > 0`, route maxima, `actual_sample_payload_bytes <= M + P + A - 1` (`profileLimits` enclosing ceiling), `payload_offset + payload_len <= actual_sample_payload_bytes` (checked arithmetic, tail bytes ignored), no address wrap -> (7) non-null mapped base and `(region_base + payload_offset) % alignment == 0`.
 - **Transmit placement and gap zeroing:** Default serialized routes (`ShmServiceConfig::new`) use `payload_alignment = 1` (`payload_offset == metadata_len`, zero gap). When `payload_alignment > 1`, `Iceoryx2ShmPublisher::loan_frame` computes `payload_offset = checked_align_up(metadata_len, alignment)`, loans `payload_offset + payload_len` bytes, zeroes any alignment gap `[metadata_len..payload_offset)` and trailing tail bytes in `LoanedFrame::send`, and verifies `payload_offset % alignment == 0` and `(region_base + payload_offset) % alignment == 0` before send.
 
 ## AoU / SEooC Boundary
@@ -66,15 +66,15 @@ cargo clippy --all-targets --offline --locked -- -D warnings
 cargo test --offline --locked -- --nocapture
 cargo test --release --offline --locked -- --nocapture
 RUSTDOCFLAGS="-D warnings" cargo doc --offline --locked --no-deps
-cargo deny --offline --config ../deny.toml --locked check bans licenses sources
+cargo deny --config ../deny.toml --locked check
 
 # 2. Real multi-process SHM integration tests and CLI helper
 cd ../verification/diagnostics/shm-smoke
 cargo fmt --check
-cargo check --no-default-features --offline --locked
+cargo check --offline --locked
 cargo clippy --all-targets --offline --locked -- -D warnings
 cargo test --offline --locked -- --nocapture
 cargo test --release --offline --locked -- --nocapture
 cargo run --offline --locked -- bench --frames 64 --meta-len 32 --payload-len 96
-cargo deny --offline --config ../../../deny.toml --locked check bans licenses sources
+cargo deny --config ../../../deny.toml --locked check
 ```

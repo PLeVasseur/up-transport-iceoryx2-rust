@@ -616,3 +616,36 @@ fn cli_bench_smoke_runs_two_processes() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn faulty_pub_rejects_oversized_alignment_before_opening_iceoryx2() -> Result<(), String> {
+    let dir = TempShmDir::new("faulty-align-reject");
+    let oversized_align = (1usize << (usize::BITS - 2)).to_string();
+    let out = Command::new(BIN)
+        .args([
+            "faulty-pub",
+            "--root",
+            &dir.shm,
+            "--service",
+            "uprotocol/v0/shm/faulty_oversized_align",
+            "--max-meta",
+            "1",
+            "--max-payload",
+            "0",
+            "--alignment",
+            &oversized_align,
+        ])
+        .output()
+        .map_err(|e| format!("run faulty-pub oversized alignment: {e}"))?;
+
+    assert!(
+        !out.status.success(),
+        "faulty-pub must reject oversized alignment before touching iceoryx2"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("faulty-pub invalid route limits"),
+        "expected route-limit refusal on stderr, got: {stderr}"
+    );
+    Ok(())
+}
