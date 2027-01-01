@@ -21,22 +21,24 @@
 //!   and must remain confined to one worker thread.
 //! - Dropping a [`ReceivedSample`] invokes stock `iceoryx2::sample::Sample::drop`; returning from
 //!   `Drop` does not establish physical return-queue completion or independent return guarantees.
-//! - [`UProtocolShmHeader::frame_crc64`] provides CRC-64/XZ framing corruption detection only;
-//!   it does not provide sender authentication, confidentiality, or AUTOSAR E2E qualification.
+//! - [`UProtocolShmHeader`] implements the `v0` 40-byte native header layout
+//!   (`#[type_name("uprotocol.shm.UProtocolShmHeader.v0")]`) with no in-hop CRC, no encoding ID,
+//!   and no wire sequence counter. Accepted residual: random in-hop corruption of Plain payloads
+//!   or non-source outer metadata is not detected by this SHM binding; protected routes rely on
+//!   E2E Profile 1 CRC-64/XZ over the E2E header and payload, payload encoding lives in wire
+//!   metadata, and sender-local monotonic telemetry stays local to [`Iceoryx2ShmPublisher`].
 
 #![no_std]
 #![deny(unsafe_code)]
 
-pub mod crc;
 pub mod error;
 pub mod header;
 pub mod transport;
 
-pub use crc::{crc64_xz, Crc64Xz};
 pub use error::{FrameError, TransportError};
 pub use header::{
-    compute_frame_crc64, UProtocolShmHeader, ValidatedFrameLayout, FLAG_CRC64_XZ, HEADER_ALIGN,
-    HEADER_SIZE, KNOWN_FLAGS_MASK, UP_SHM_MAGIC, UP_SHM_VERSION,
+    UProtocolShmHeader, ValidatedFrameLayout, HEADER_ALIGN, HEADER_SIZE, UP_SHM_HEADER_TYPE_NAME,
+    UP_SHM_VERSION,
 };
 pub use transport::{
     Iceoryx2ShmPublisher, Iceoryx2ShmSubscriber, LoanedFrame, PublishReceipt, ReceivedSample,

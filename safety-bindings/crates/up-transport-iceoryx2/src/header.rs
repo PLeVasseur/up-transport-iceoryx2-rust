@@ -1,23 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Padding-free 40-byte, 8-byte-aligned `UProtocolShmHeader` user header.
+//! Padding-free 40-byte, 8-byte-aligned `UProtocolShmHeader` user header (`v0` spec layout).
+//!
+//! Conforms to `UPProtocol.Spec.Transport.Iceoryx2` (`up-l1/bindings/iceoryx2.adoc`
+//! `dsn~up-transport-iceoryx2-header-version~1` and `def~up-transport-iceoryx2-receive-envelope~2`).
 
 use iceoryx2::prelude::ZeroCopySend;
 
-use crate::crc::Crc64Xz;
 use crate::error::FrameError;
 use crate::transport::RouteLimits;
 
-/// Magic identifier for uProtocol SHM v1 user headers (`"UPS1"`).
-pub const UP_SHM_MAGIC: [u8; 4] = *b"UPS1";
+/// Current layout version of [`UProtocolShmHeader`] (`v0`).
+pub const UP_SHM_VERSION: u8 = 0;
 
-/// Current layout version of [`UProtocolShmHeader`].
-pub const UP_SHM_VERSION: u8 = 1;
-
-/// Flag indicating `frame_crc64` holds a CRC-64/XZ digest over header fields and frame bytes.
-pub const FLAG_CRC64_XZ: u8 = 0x01;
-
-/// Mask of all flag bits defined in [`UP_SHM_VERSION`].
-pub const KNOWN_FLAGS_MASK: u8 = FLAG_CRC64_XZ;
+/// Exact iceoryx2 `ZeroCopySend` type name registered for the `v0` user header layout.
+///
+/// Distinct from the retired `v1` (`UPS1`) type name so `iceoryx2 0.11.0` rejects incompatible
+/// peers at service open time.
+pub const UP_SHM_HEADER_TYPE_NAME: &str = "uprotocol.shm.UProtocolShmHeader.v0";
 
 /// Exact byte size of [`UProtocolShmHeader`].
 pub const HEADER_SIZE: usize = 40;
@@ -25,171 +24,255 @@ pub const HEADER_SIZE: usize = 40;
 /// Exact byte alignment of [`UProtocolShmHeader`].
 pub const HEADER_ALIGN: usize = 8;
 
-/// Padding-free 40-byte, 8-aligned user header carried alongside each iceoryx2 `[u8]` sample.
+/// Maximum valid single-object byte offset/extent (`isize::MAX` on Rust targets with signed
+/// pointer displacements, matching `Limits.objectMax` in `UPProtocol.Spec.Transport.Iceoryx2`).
+const OBJECT_MAX: usize = isize::MAX.unsigned_abs();
+
+/// Maximum representable power-of-two alignment (`2^(W - 1)`, matching `Limits.alignmentMax`
+/// in `UPProtocol.Spec.Transport.Iceoryx2`).
+const ALIGNMENT_MAX: usize = 1usize << (usize::BITS - 1);
+
+/// Padding-free 40-byte, 8-byte-aligned `v0` user header carried alongside each iceoryx2 `[u8]`
+/// sample.
 ///
-/// Field layout (no implicit padding):
-/// - `0..4`: `magic` (`[u8; 4]`, expected [`UP_SHM_MAGIC`])
-/// - `4..5`: `version` (`u8`, expected [`UP_SHM_VERSION`])
-/// - `5..6`: `flags` (`u8`, bitmask of [`KNOWN_FLAGS_MASK`])
-/// - `6..8`: `encoding_id` (`u16`, opaque wire/payload encoding identifier)
-/// - `8..12`: `metadata_len` (`u32`, metadata prefix length in bytes)
-/// - `12..16`: `payload_len` (`u32`, payload length in bytes immediately following metadata)
-/// - `16..24`: `frame_seq` (`u64`, monotonic publisher frame sequence number)
-/// - `24..32`: `frame_crc64` (`u64`, CRC-64/XZ when [`FLAG_CRC64_XZ`] is set, else `0`)
-/// - `32..40`: `reserved` (`u64`, must be `0`)
+/// Native processor byte order (`#[repr(C)]`, zero implicit padding):
+/// - `0..1`: `version: u8` (`0`, [`UP_SHM_VERSION`])
+/// - `1..8`: `reserved: [u8; 7]` (must be written and validated as `[0; 7]`)
+/// - `8..16`: `metadata_len: u64` (native-order unsigned integer; must be `> 0`)
+/// - `16..24`: `payload_offset: u64` (native-order unsigned integer; byte offset relative to byte
+///   region start, `>= metadata_len`)
+/// - `24..32`: `payload_len: u64` (native-order unsigned integer; logical payload byte count)
+/// - `32..40`: `alignment: u64` (native-order unsigned integer; power of two `>= 1`)
+///
+/// `v0` carries no in-hop CRC, encoding ID, or wire sequence number: payload encoding lives in
+/// serialized wire metadata, protected routes rely on E2E Profile 1 CRC-64/XZ over the E2E header
+/// and payload, and sender-local monotonic telemetry remains local to the publisher.
 // SAFETY: `#[derive(ZeroCopySend)]` emits `unsafe impl ZeroCopySend` for this `#[repr(C)]`
 // struct. Compile-time assertions below enforce exact size 40, alignment 8, zero implicit
 // padding (sum of primitive field sizes equals struct size), and fixed offsets. Every field is
-// a plain integer or byte array with no pointers, references, or heap indirection.
+// a plain unsigned integer or byte array with no pointers, references, or heap indirection.
 #[allow(unsafe_code)]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ZeroCopySend)]
-#[type_name("uprotocol.shm.UProtocolShmHeader.v1")]
+#[type_name("uprotocol.shm.UProtocolShmHeader.v0")]
 pub struct UProtocolShmHeader {
-    /// Fixed protocol framing magic ([`UP_SHM_MAGIC`]).
-    pub magic: [u8; 4],
-    /// Header layout version ([`UP_SHM_VERSION`]).
+    /// Header layout version ([`UP_SHM_VERSION`], must be `0`).
     pub version: u8,
-    /// Feature flags ([`FLAG_CRC64_XZ`]).
-    pub flags: u8,
-    /// Opaque wire/payload encoding identifier.
-    pub encoding_id: u16,
-    /// Length in bytes of the metadata prefix at offset 0 of the byte region.
-    pub metadata_len: u32,
-    /// Length in bytes of the payload immediately following metadata.
-    pub payload_len: u32,
-    /// Monotonic per-publisher sequence number.
-    pub frame_seq: u64,
-    /// Optional CRC-64/XZ over immutable header fields and `metadata || payload`.
-    pub frame_crc64: u64,
-    /// Reserved for future header extensions; must be written and validated as `0`.
-    pub reserved: u64,
+    /// Reserved bytes (`1..8`); must be written and validated as `[0; 7]`.
+    pub reserved: [u8; 7],
+    /// Length in bytes of the metadata prefix at offset `0` of the byte region (must be `> 0`).
+    pub metadata_len: u64,
+    /// Byte offset of the payload start relative to byte `0` of the byte region.
+    pub payload_offset: u64,
+    /// Length in bytes of the logical payload starting at `payload_offset`.
+    pub payload_len: u64,
+    /// Power-of-two payload alignment in bytes (`>= 1`) declared by the writer.
+    pub alignment: u64,
 }
 
 const _: () = assert!(
-    core::mem::size_of::<UProtocolShmHeader>() == 40
-        && core::mem::align_of::<UProtocolShmHeader>() == 8
+    core::mem::size_of::<UProtocolShmHeader>() == HEADER_SIZE
+        && core::mem::align_of::<UProtocolShmHeader>() == HEADER_ALIGN
 );
 const _: () = assert!(
-    core::mem::size_of::<[u8; 4]>()
-        + core::mem::size_of::<u8>()
-        + core::mem::size_of::<u8>()
-        + core::mem::size_of::<u16>()
-        + core::mem::size_of::<u32>()
-        + core::mem::size_of::<u32>()
+    core::mem::size_of::<u8>()
+        + core::mem::size_of::<[u8; 7]>()
+        + core::mem::size_of::<u64>()
         + core::mem::size_of::<u64>()
         + core::mem::size_of::<u64>()
         + core::mem::size_of::<u64>()
         == core::mem::size_of::<UProtocolShmHeader>()
 );
-const _: () = assert!(core::mem::offset_of!(UProtocolShmHeader, magic) == 0);
-const _: () = assert!(core::mem::offset_of!(UProtocolShmHeader, version) == 4);
-const _: () = assert!(core::mem::offset_of!(UProtocolShmHeader, flags) == 5);
-const _: () = assert!(core::mem::offset_of!(UProtocolShmHeader, encoding_id) == 6);
+const _: () = assert!(core::mem::offset_of!(UProtocolShmHeader, version) == 0);
+const _: () = assert!(core::mem::offset_of!(UProtocolShmHeader, reserved) == 1);
 const _: () = assert!(core::mem::offset_of!(UProtocolShmHeader, metadata_len) == 8);
-const _: () = assert!(core::mem::offset_of!(UProtocolShmHeader, payload_len) == 12);
-const _: () = assert!(core::mem::offset_of!(UProtocolShmHeader, frame_seq) == 16);
-const _: () = assert!(core::mem::offset_of!(UProtocolShmHeader, frame_crc64) == 24);
-const _: () = assert!(core::mem::offset_of!(UProtocolShmHeader, reserved) == 32);
+const _: () = assert!(core::mem::offset_of!(UProtocolShmHeader, payload_offset) == 16);
+const _: () = assert!(core::mem::offset_of!(UProtocolShmHeader, payload_len) == 24);
+const _: () = assert!(core::mem::offset_of!(UProtocolShmHeader, alignment) == 32);
 
 /// Validated byte-region extents derived from a checked [`UProtocolShmHeader`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ValidatedFrameLayout {
-    /// Validated metadata length in bytes (`0..metadata_len`).
+    /// Validated metadata length in bytes (`0..metadata_len`, guaranteed `> 0`).
     pub metadata_len: usize,
-    /// Validated payload length in bytes (`metadata_len..total_len`).
+    /// Validated payload offset relative to byte `0` of the byte region (`>= metadata_len`).
+    pub payload_offset: usize,
+    /// Validated logical payload length in bytes (`payload_offset..payload_end`).
     pub payload_len: usize,
-    /// Validated total byte-region length (`metadata_len + payload_len`).
-    pub total_len: usize,
-}
-
-/// Computes the canonical CRC-64/XZ over immutable header fields and `metadata || payload`.
-#[must_use]
-pub fn compute_frame_crc64(header: &UProtocolShmHeader, metadata: &[u8], payload: &[u8]) -> u64 {
-    let mut hasher = Crc64Xz::new();
-    hasher.update(&header.magic);
-    hasher.update(&[header.version, header.flags]);
-    hasher.update(&header.encoding_id.to_le_bytes());
-    hasher.update(&header.metadata_len.to_le_bytes());
-    hasher.update(&header.payload_len.to_le_bytes());
-    hasher.update(&header.frame_seq.to_le_bytes());
-    hasher.update(&header.reserved.to_le_bytes());
-    hasher.update(metadata);
-    hasher.update(payload);
-    hasher.finalize()
+    /// Validated power-of-two payload alignment in bytes (`>= route alignment`).
+    pub alignment: usize,
+    /// Validated occupied byte end offset (`payload_offset + payload_len`, `<= slice_len`).
+    pub payload_end: usize,
 }
 
 impl UProtocolShmHeader {
-    /// Builds a valid v1 header with [`FLAG_CRC64_XZ`] populated from `metadata` and `payload`.
+    /// Constructs a canonical `v0` header (`version = 0`, `reserved = [0; 7]`).
     #[must_use]
-    pub fn with_crc64(
-        encoding_id: u16,
-        frame_seq: u64,
-        metadata: &[u8],
-        payload: &[u8],
-    ) -> Option<Self> {
-        let metadata_len = u32::try_from(metadata.len()).ok()?;
-        let payload_len = u32::try_from(payload.len()).ok()?;
-        let mut header = Self {
-            magic: UP_SHM_MAGIC,
+    pub const fn new(
+        metadata_len: u64,
+        payload_offset: u64,
+        payload_len: u64,
+        alignment: u64,
+    ) -> Self {
+        Self {
             version: UP_SHM_VERSION,
-            flags: FLAG_CRC64_XZ,
-            encoding_id,
+            reserved: [0u8; 7],
             metadata_len,
+            payload_offset,
             payload_len,
-            frame_seq,
-            frame_crc64: 0,
-            reserved: 0,
-        };
-        header.frame_crc64 = compute_frame_crc64(&header, metadata, payload);
-        Some(header)
+            alignment,
+        }
     }
 
-    /// Validates all header fields and length bounds against `slice_len` and `limits`
-    /// without reading any byte of the shared-memory byte region.
-    pub fn validate_layout(
-        &self,
-        slice_len: usize,
-        limits: &RouteLimits,
-    ) -> Result<ValidatedFrameLayout, FrameError> {
-        if self.magic != UP_SHM_MAGIC {
-            return Err(FrameError::InvalidMagic { actual: self.magic });
+    /// Encodes the header into its exact 40-byte native-order representation without `unsafe`.
+    ///
+    /// Field offsets and zero implicit padding are compile-time asserted above, so these bytes
+    /// match the in-memory `#[repr(C)]` representation on the compilation target.
+    #[must_use]
+    pub fn to_native_bytes(&self) -> [u8; HEADER_SIZE] {
+        let mut out = [0u8; HEADER_SIZE];
+        if let Some(slot) = out.first_mut() {
+            *slot = self.version;
         }
+        if let Some(dst) = out.get_mut(1..8) {
+            dst.copy_from_slice(&self.reserved);
+        }
+        if let Some(dst) = out.get_mut(8..16) {
+            dst.copy_from_slice(&self.metadata_len.to_ne_bytes());
+        }
+        if let Some(dst) = out.get_mut(16..24) {
+            dst.copy_from_slice(&self.payload_offset.to_ne_bytes());
+        }
+        if let Some(dst) = out.get_mut(24..32) {
+            dst.copy_from_slice(&self.payload_len.to_ne_bytes());
+        }
+        if let Some(dst) = out.get_mut(32..40) {
+            dst.copy_from_slice(&self.alignment.to_ne_bytes());
+        }
+        out
+    }
+
+    /// Decodes a 40-byte native-order slice into a raw [`UProtocolShmHeader`] without validating
+    /// field values (other than exact 40-byte header extent).
+    pub fn from_native_bytes(bytes: &[u8]) -> Result<Self, FrameError> {
+        let arr: &[u8; HEADER_SIZE] = bytes
+            .try_into()
+            .map_err(|_| FrameError::InvalidHeaderStorage)?;
+
+        let version = arr
+            .first()
+            .copied()
+            .ok_or(FrameError::InvalidHeaderStorage)?;
+
+        let mut reserved = [0u8; 7];
+        let res_slice = arr.get(1..8).ok_or(FrameError::InvalidHeaderStorage)?;
+        reserved.copy_from_slice(res_slice);
+
+        let read_u64 = |start: usize| -> Result<u64, FrameError> {
+            let end = start
+                .checked_add(8)
+                .ok_or(FrameError::InvalidHeaderStorage)?;
+            let slice = arr
+                .get(start..end)
+                .ok_or(FrameError::InvalidHeaderStorage)?;
+            let word: [u8; 8] = slice
+                .try_into()
+                .map_err(|_| FrameError::InvalidHeaderStorage)?;
+            Ok(u64::from_ne_bytes(word))
+        };
+
+        Ok(Self {
+            version,
+            reserved,
+            metadata_len: read_u64(8)?,
+            payload_offset: read_u64(16)?,
+            payload_len: read_u64(24)?,
+            alignment: read_u64(32)?,
+        })
+    }
+
+    /// Checks header storage invariants (Check 0 of `UPProtocol.Spec.Transport.Iceoryx2`).
+    pub(crate) fn validate_header_storage(
+        header_base: usize,
+        header_byte_len: usize,
+    ) -> Result<(), FrameError> {
+        if header_byte_len != HEADER_SIZE
+            || header_base == 0
+            || !header_base.is_multiple_of(HEADER_ALIGN)
+            || header_base.checked_add(HEADER_SIZE - 1).is_none()
+        {
+            return Err(FrameError::InvalidHeaderStorage);
+        }
+        Ok(())
+    }
+
+    /// Validates Checks 1 through 6a against `raw_elements` and `limits` WITHOUT forming or
+    /// dereferencing any payload slice.
+    pub(crate) fn validate_header_and_extent_raw(
+        &self,
+        raw_elements: u64,
+        limits: &RouteLimits,
+    ) -> Result<(ValidatedFrameLayout, usize), FrameError> {
+        let max_frame_bytes = limits
+            .max_frame_bytes_checked()
+            .ok_or(FrameError::WidthExceeded)?;
+
+        // Check 1: version byte must be 0.
         if self.version != UP_SHM_VERSION {
             return Err(FrameError::UnsupportedVersion {
                 actual: self.version,
             });
         }
-        if (self.flags & !KNOWN_FLAGS_MASK) != 0 {
-            return Err(FrameError::InvalidFlags { actual: self.flags });
-        }
-        if self.reserved != 0 {
+
+        // Check 2: all seven reserved bytes must be 0.
+        if self.reserved != [0u8; 7] {
             return Err(FrameError::NonZeroReserved {
                 actual: self.reserved,
             });
         }
 
-        let max_frame_bytes = limits
-            .max_frame_bytes_checked()
-            .ok_or(FrameError::LengthOverflow)?;
-        if slice_len > max_frame_bytes {
-            return Err(FrameError::SliceExceedsRouteMax {
-                slice_len,
-                max_frame_bytes,
+        // Check 3: target width, single-object ceiling (`isize::MAX`), and alignment ceiling.
+        let metadata_len = usize::try_from(self.metadata_len)
+            .ok()
+            .filter(|&v| v <= OBJECT_MAX)
+            .ok_or(FrameError::WidthExceeded)?;
+        let payload_offset = usize::try_from(self.payload_offset)
+            .ok()
+            .filter(|&v| v <= OBJECT_MAX)
+            .ok_or(FrameError::WidthExceeded)?;
+        let payload_len = usize::try_from(self.payload_len)
+            .ok()
+            .filter(|&v| v <= OBJECT_MAX)
+            .ok_or(FrameError::WidthExceeded)?;
+        let payload_end = payload_offset
+            .checked_add(payload_len)
+            .filter(|&v| v <= OBJECT_MAX)
+            .ok_or(FrameError::WidthExceeded)?;
+        let alignment = usize::try_from(self.alignment)
+            .ok()
+            .filter(|&v| v <= ALIGNMENT_MAX)
+            .ok_or(FrameError::WidthExceeded)?;
+
+        // Check 4: alignment must be a non-zero power of two and meet route minimum.
+        if !alignment.is_power_of_two() || alignment < limits.payload_alignment {
+            return Err(FrameError::InvalidAlignment {
+                actual: self.alignment,
+                min_alignment: limits.payload_alignment,
             });
         }
 
-        let metadata_len =
-            usize::try_from(self.metadata_len).map_err(|_| FrameError::MetadataExceedsMax {
-                metadata_len: usize::MAX,
-                max_metadata_len: limits.max_metadata_len,
-            })?;
-        let payload_len =
-            usize::try_from(self.payload_len).map_err(|_| FrameError::PayloadExceedsMax {
-                payload_len: usize::MAX,
-                max_payload_len: limits.max_payload_len,
-            })?;
+        // Check 5: payload must not overlap metadata (`payload_offset >= metadata_len`).
+        if payload_offset < metadata_len {
+            return Err(FrameError::PayloadOverlapsMetadata {
+                metadata_len,
+                payload_offset,
+            });
+        }
 
+        // Check 6a: non-empty metadata, route maxima, and sample slice bounds (checked math).
+        if metadata_len == 0 {
+            return Err(FrameError::EmptyMetadata);
+        }
         if metadata_len > limits.max_metadata_len {
             return Err(FrameError::MetadataExceedsMax {
                 metadata_len,
@@ -203,58 +286,123 @@ impl UProtocolShmHeader {
             });
         }
 
-        let total_len = metadata_len
-            .checked_add(payload_len)
-            .ok_or(FrameError::LengthOverflow)?;
-        if total_len != slice_len {
-            return Err(FrameError::LengthMismatch {
-                declared_total: total_len,
+        let slice_len = usize::try_from(raw_elements)
+            .map_err(|_| FrameError::SliceLengthUnrepresentable { raw_elements })?;
+        if slice_len > max_frame_bytes {
+            return Err(FrameError::SliceExceedsRouteMax {
+                slice_len,
+                max_frame_bytes,
+            });
+        }
+        if payload_end > slice_len {
+            return Err(FrameError::ExtentExceedsSlice {
+                payload_end,
                 slice_len,
             });
         }
 
-        Ok(ValidatedFrameLayout {
-            metadata_len,
-            payload_len,
-            total_len,
-        })
+        Ok((
+            ValidatedFrameLayout {
+                metadata_len,
+                payload_offset,
+                payload_len,
+                alignment,
+                payload_end,
+            },
+            slice_len,
+        ))
     }
 
-    /// Validates the byte region integrity after [`Self::validate_layout`] succeeds.
-    pub fn verify_bytes(
-        &self,
-        bytes: &[u8],
+    /// Validates Check 6b (`region_base + payload_end` no address wrap) and Check 7
+    /// (`region_base != 0`, `region_base + payload_offset != 0`, and
+    /// `(region_base + payload_offset) % alignment == 0`).
+    pub(crate) fn validate_mapped_address(
+        region_base: usize,
         layout: ValidatedFrameLayout,
     ) -> Result<(), FrameError> {
-        if bytes.len() != layout.total_len {
-            return Err(FrameError::LengthMismatch {
-                declared_total: layout.total_len,
-                slice_len: bytes.len(),
-            });
+        // Check 6b: mapped region end must not wrap the target address space.
+        if region_base.checked_add(layout.payload_end).is_none() {
+            return Err(FrameError::AddressOverflow);
         }
 
-        let metadata = bytes
-            .get(..layout.metadata_len)
-            .ok_or(FrameError::LengthOverflow)?;
-        let payload = bytes
-            .get(layout.metadata_len..layout.total_len)
-            .ok_or(FrameError::LengthOverflow)?;
-
-        if (self.flags & FLAG_CRC64_XZ) != 0 {
-            let computed = compute_frame_crc64(self, metadata, payload);
-            if computed != self.frame_crc64 {
-                return Err(FrameError::ChecksumMismatch {
-                    expected: self.frame_crc64,
-                    actual: computed,
-                });
-            }
-        } else if self.frame_crc64 != 0 {
-            return Err(FrameError::UnexpectedChecksum {
-                actual: self.frame_crc64,
+        // Check 7: non-null base/payload address and exact payload alignment modulo `alignment`.
+        let payload_addr = region_base
+            .checked_add(layout.payload_offset)
+            .ok_or(FrameError::AddressOverflow)?;
+        if region_base == 0 || payload_addr == 0 || !payload_addr.is_multiple_of(layout.alignment) {
+            return Err(FrameError::MisalignedPayload {
+                region_base,
+                payload_offset: layout.payload_offset,
+                alignment: layout.alignment,
             });
         }
 
         Ok(())
+    }
+
+    /// Validates all `v0` header fields, route bounds, and offset alignment assuming the byte
+    /// region starts at an address aligned to `self.alignment` (`payload_offset % alignment == 0`).
+    ///
+    /// Executes Checks 1 through 7 in exact `UPProtocol.Spec.Transport.Iceoryx2` order.
+    pub fn validate_layout(
+        &self,
+        slice_len: usize,
+        limits: &RouteLimits,
+    ) -> Result<ValidatedFrameLayout, FrameError> {
+        let raw_elements = u64::try_from(slice_len).map_err(|_| FrameError::WidthExceeded)?;
+        let (layout, _) = self.validate_header_and_extent_raw(raw_elements, limits)?;
+
+        // Check 7 (base-relative): when the byte region base is aligned to `layout.alignment`,
+        // `(base + payload_offset) % alignment == 0` holds iff `payload_offset % alignment == 0`.
+        if !layout.payload_offset.is_multiple_of(layout.alignment) {
+            return Err(FrameError::MisalignedPayload {
+                region_base: 0,
+                payload_offset: layout.payload_offset,
+                alignment: layout.alignment,
+            });
+        }
+
+        Ok(layout)
+    }
+
+    /// Validates all `v0` header storage, field, extent, and mapped-address checks (Checks 0
+    /// through 7 in exact `UPProtocol.Spec.Transport.Iceoryx2` order) using explicit mapped
+    /// addresses for both the 40-byte user header and byte region.
+    pub fn validate_mapped_layout(
+        &self,
+        header_base: usize,
+        region_base: usize,
+        slice_len: usize,
+        limits: &RouteLimits,
+    ) -> Result<ValidatedFrameLayout, FrameError> {
+        let _ = limits
+            .max_frame_bytes_checked()
+            .ok_or(FrameError::WidthExceeded)?;
+        Self::validate_header_storage(header_base, HEADER_SIZE)?;
+        let raw_elements = u64::try_from(slice_len).map_err(|_| FrameError::WidthExceeded)?;
+        let (layout, _) = self.validate_header_and_extent_raw(raw_elements, limits)?;
+        Self::validate_mapped_address(region_base, layout)?;
+        Ok(layout)
+    }
+
+    /// Decodes a raw header byte slice and runs Checks 0 through 7 in exact
+    /// `UPProtocol.Spec.Transport.Iceoryx2` order.
+    pub fn validate_raw_frame(
+        header_base: usize,
+        header_bytes: &[u8],
+        region_base: usize,
+        slice_len: usize,
+        limits: &RouteLimits,
+    ) -> Result<(Self, ValidatedFrameLayout), FrameError> {
+        let _ = limits
+            .max_frame_bytes_checked()
+            .ok_or(FrameError::WidthExceeded)?;
+        Self::validate_header_storage(header_base, header_bytes.len())?;
+        let header = Self::from_native_bytes(header_bytes)?;
+        let raw_elements = u64::try_from(slice_len).map_err(|_| FrameError::WidthExceeded)?;
+        let (layout, _) = header.validate_header_and_extent_raw(raw_elements, limits)?;
+        Self::validate_mapped_address(region_base, layout)?;
+        Ok((header, layout))
     }
 }
 
@@ -262,7 +410,40 @@ impl UProtocolShmHeader {
 mod tests {
     use super::*;
 
-    fn test_limits() -> RouteLimits {
+    /// Exact `proto1` `v0_contiguous.header.bin` golden vector (SHA-256
+    /// `eeea6bc6e622ec1c4068962797fa4d9163d9a7886b6e2e0b706e6a022472ebc4`, little-endian native
+    /// processor byte order on `x86_64`): `metadata=8, offset=8, payload=4, alignment=8`.
+    const GOLDEN_V0_CONTIGUOUS_HEADER_LE: [u8; HEADER_SIZE] = [
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // version=0, reserved=[0; 7]
+        0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // metadata_len=8
+        0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // payload_offset=8
+        0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // payload_len=4
+        0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // alignment=8
+    ];
+
+    /// Exact `proto1` `v0_aligned_gap.header.bin` golden vector (SHA-256
+    /// `0d7c6a36dfdc367a4eb83f23b7ccdafefc527c77e6688d0c4efc18c76b73f1cb`, little-endian native
+    /// processor byte order on `x86_64`): `metadata=5, offset=16, payload=6, alignment=16`.
+    const GOLDEN_V0_ALIGNED_GAP_HEADER_LE: [u8; HEADER_SIZE] = [
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // version=0, reserved=[0; 7]
+        0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // metadata_len=5
+        0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // payload_offset=16
+        0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // payload_len=6
+        0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // alignment=16
+    ];
+
+    /// Exact retired `UPS1` (`v1`) golden header vector from `proto1` (`ups1_live.header.bin`,
+    /// byte 0 = `b'U'` = `0x55`) used to prove fail-closed Check 1 refusal and progressive
+    /// peel-back parity with `UPProtocol.Spec.Transport.Iceoryx2`.
+    const LEGACY_UPS1_HEADER_LE: [u8; HEADER_SIZE] = [
+        0x55, 0x50, 0x53, 0x31, 0x01, 0x01, 0x02, 0x01, // "UPS1", ver=1, flags=1, enc=0x0102
+        0x05, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, // meta=5, payload=6
+        0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // frame_seq=7
+        0xa2, 0x3f, 0x7d, 0xda, 0x72, 0x74, 0xb1, 0x02, // frame_crc64
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // reserved=0
+    ];
+
+    fn limits_align_8() -> RouteLimits {
         RouteLimits {
             max_metadata_len: 64,
             max_payload_len: 256,
@@ -270,138 +451,375 @@ mod tests {
         }
     }
 
-    #[test]
-    fn header_layout_invariants_hold() {
-        assert_eq!(core::mem::size_of::<UProtocolShmHeader>(), HEADER_SIZE);
-        assert_eq!(core::mem::align_of::<UProtocolShmHeader>(), HEADER_ALIGN);
-    }
-
-    #[test]
-    fn valid_header_and_bytes_pass_validation() {
-        let meta = [0xAAu8; 32];
-        let payload = [0x55u8; 96];
-        let mut frame = [0u8; 128];
-        frame[..32].copy_from_slice(&meta);
-        frame[32..].copy_from_slice(&payload);
-
-        let header = UProtocolShmHeader::with_crc64(0x0102, 7, &meta, &payload);
-        assert!(header.is_some());
-        if let Some(h) = header {
-            let layout = h.validate_layout(frame.len(), &test_limits());
-            assert_eq!(
-                layout,
-                Ok(ValidatedFrameLayout {
-                    metadata_len: 32,
-                    payload_len: 96,
-                    total_len: 128,
-                })
-            );
-            if let Ok(valid) = layout {
-                assert_eq!(h.verify_bytes(&frame, valid), Ok(()));
-            }
+    fn limits_align_16() -> RouteLimits {
+        RouteLimits {
+            max_metadata_len: 64,
+            max_payload_len: 256,
+            payload_alignment: 16,
         }
     }
 
     #[test]
-    fn corrupted_magic_version_flags_reserved_lengths_and_payload_fail_cleanly(
-    ) -> Result<(), &'static str> {
-        let meta = [0x11u8; 32];
-        let payload = [0x22u8; 96];
-        let mut frame = [0u8; 128];
-        frame[..32].copy_from_slice(&meta);
-        frame[32..].copy_from_slice(&payload);
-
-        let base = UProtocolShmHeader::with_crc64(1, 0, &meta, &payload)
-            .ok_or("header construction failed")?;
-
-        let mut bad_magic = base;
-        bad_magic.magic[0] ^= 0x01;
+    fn header_layout_invariants_and_type_name_hold() {
+        assert_eq!(core::mem::size_of::<UProtocolShmHeader>(), HEADER_SIZE);
+        assert_eq!(core::mem::align_of::<UProtocolShmHeader>(), HEADER_ALIGN);
+        assert_eq!(UP_SHM_VERSION, 0);
         assert_eq!(
-            bad_magic.validate_layout(frame.len(), &test_limits()),
-            Err(FrameError::InvalidMagic {
-                actual: bad_magic.magic
+            UP_SHM_HEADER_TYPE_NAME,
+            "uprotocol.shm.UProtocolShmHeader.v0"
+        );
+        // SAFETY: `ZeroCopySend::type_name` returns a static string literal emitted by the
+        // `#[type_name(...)]` derive attribute on `UProtocolShmHeader`.
+        #[allow(unsafe_code)]
+        let derived_name = unsafe { <UProtocolShmHeader as ZeroCopySend>::type_name() };
+        assert_eq!(derived_name, UP_SHM_HEADER_TYPE_NAME);
+    }
+
+    #[test]
+    fn golden_v0_contiguous_and_aligned_gap_vectors_match_native_le_layout(
+    ) -> Result<(), FrameError> {
+        // The two inlined `proto1` golden vectors encode `u64` fields in little-endian native
+        // processor byte order (`x86_64-unknown-linux-gnu`).
+        #[cfg(target_endian = "little")]
+        {
+            let contig = UProtocolShmHeader::new(8, 8, 4, 8);
+            assert_eq!(contig.to_native_bytes(), GOLDEN_V0_CONTIGUOUS_HEADER_LE);
+            let (decoded_contig, contig_layout) = UProtocolShmHeader::validate_raw_frame(
+                0x1000,
+                &GOLDEN_V0_CONTIGUOUS_HEADER_LE,
+                0x2000,
+                12,
+                &limits_align_8(),
+            )?;
+            assert_eq!(decoded_contig, contig);
+            assert_eq!(
+                contig_layout,
+                ValidatedFrameLayout {
+                    metadata_len: 8,
+                    payload_offset: 8,
+                    payload_len: 4,
+                    alignment: 8,
+                    payload_end: 12,
+                }
+            );
+
+            let gap = UProtocolShmHeader::new(5, 16, 6, 16);
+            assert_eq!(gap.to_native_bytes(), GOLDEN_V0_ALIGNED_GAP_HEADER_LE);
+            let (decoded_gap, gap_layout) = UProtocolShmHeader::validate_raw_frame(
+                0x1000,
+                &GOLDEN_V0_ALIGNED_GAP_HEADER_LE,
+                0x2000,
+                22,
+                &limits_align_16(),
+            )?;
+            assert_eq!(decoded_gap, gap);
+            assert_eq!(
+                gap_layout,
+                ValidatedFrameLayout {
+                    metadata_len: 5,
+                    payload_offset: 16,
+                    payload_len: 6,
+                    alignment: 16,
+                    payload_end: 22,
+                }
+            );
+
+            // Unaligned region base compensated by gap + trailing tail bytes (`v0_base_gap_tail`:
+            // base=0x2004, meta=3, offset=12, payload=4, align=16, tail=5 => slice_len=21).
+            let base_gap = UProtocolShmHeader::new(3, 12, 4, 16);
+            let base_gap_layout =
+                base_gap.validate_mapped_layout(0x1000, 0x2004, 21, &limits_align_16())?;
+            assert_eq!(
+                base_gap_layout,
+                ValidatedFrameLayout {
+                    metadata_len: 3,
+                    payload_offset: 12,
+                    payload_len: 4,
+                    alignment: 16,
+                    payload_end: 16,
+                }
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_ups1_header_refused_at_check1_and_progressive_peelback_matches_lean() {
+        let limits = limits_align_16();
+
+        // Check 1: byte 0 is `0x55` ('U'), refused immediately before checking reserved or layout.
+        assert_eq!(
+            UProtocolShmHeader::validate_raw_frame(
+                0x1000,
+                &LEGACY_UPS1_HEADER_LE,
+                0x2000,
+                11,
+                &limits
+            ),
+            Err(FrameError::UnsupportedVersion { actual: 0x55 })
+        );
+
+        // Progressive peel-back 1: zero byte 0 -> refused at Check 2 (non-zero reserved bytes 1..8).
+        let mut peel1 = LEGACY_UPS1_HEADER_LE;
+        if let Some(b0) = peel1.first_mut() {
+            *b0 = 0;
+        }
+        assert_eq!(
+            UProtocolShmHeader::validate_raw_frame(0x1000, &peel1, 0x2000, 11, &limits),
+            Err(FrameError::NonZeroReserved {
+                actual: [0x50, 0x53, 0x31, 0x01, 0x01, 0x02, 0x01]
             })
         );
 
-        let mut bad_ver = base;
-        bad_ver.version = 2;
+        // Progressive peel-back 2: zero bytes 0..8 -> UPS1's `reserved=0` sits in v0's `alignment`
+        // slot -> refused at Check 4 (`InvalidAlignment`).
+        let mut peel2 = LEGACY_UPS1_HEADER_LE;
+        if let Some(prefix) = peel2.get_mut(..8) {
+            prefix.fill(0);
+        }
         assert_eq!(
-            bad_ver.validate_layout(frame.len(), &test_limits()),
-            Err(FrameError::UnsupportedVersion { actual: 2 })
+            UProtocolShmHeader::validate_raw_frame(0x1000, &peel2, 0x2000, 11, &limits),
+            Err(FrameError::InvalidAlignment {
+                actual: 0,
+                min_alignment: 16,
+            })
         );
 
-        let mut bad_flags = base;
-        bad_flags.flags = 0x80;
+        // Progressive peel-back 3 (64-bit LE): patch alignment=16 -> UPS1 packs payload_len=6
+        // in the upper 32 bits of v0's metadata_len word -> `offset (7) < metadata (0x6_0000_0005)`
+        // -> refused at Check 5 (`PayloadOverlapsMetadata`).
+        #[cfg(all(target_pointer_width = "64", target_endian = "little"))]
+        {
+            let mut peel3 = peel2;
+            if let Some(align_slot) = peel3.get_mut(32..40) {
+                align_slot.copy_from_slice(&16u64.to_ne_bytes());
+            }
+            assert_eq!(
+                UProtocolShmHeader::validate_raw_frame(0x1000, &peel3, 0x2000, 11, &limits),
+                Err(FrameError::PayloadOverlapsMetadata {
+                    metadata_len: 0x0000_0006_0000_0005,
+                    payload_offset: 7,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn ordered_seven_checks_and_precedence_match_lean() -> Result<(), FrameError> {
+        let limits = limits_align_16();
+        let valid = UProtocolShmHeader::new(5, 16, 6, 16);
+        let valid_bytes = valid.to_native_bytes();
+        assert!(valid.validate_layout(22, &limits).is_ok());
+        assert!(valid
+            .validate_mapped_layout(0x1000, 0x2000, 22, &limits)
+            .is_ok());
+
+        // Check 0: header storage length, null/unaligned/overflowing header_base.
         assert_eq!(
-            bad_flags.validate_layout(frame.len(), &test_limits()),
-            Err(FrameError::InvalidFlags { actual: 0x80 })
+            UProtocolShmHeader::validate_raw_frame(
+                0x1000,
+                valid_bytes.get(..39).unwrap_or(&[]),
+                0x2000,
+                22,
+                &limits
+            ),
+            Err(FrameError::InvalidHeaderStorage)
+        );
+        assert_eq!(
+            valid.validate_mapped_layout(0, 0x2000, 22, &limits),
+            Err(FrameError::InvalidHeaderStorage)
+        );
+        assert_eq!(
+            valid.validate_mapped_layout(0x1004, 0x2000, 22, &limits),
+            Err(FrameError::InvalidHeaderStorage)
+        );
+        assert_eq!(
+            valid.validate_mapped_layout(usize::MAX - 31, 0x2000, 22, &limits),
+            Err(FrameError::InvalidHeaderStorage)
         );
 
-        let mut bad_reserved = base;
-        bad_reserved.reserved = 1;
+        // Check 1: bad version.
+        let mut bad_ver = valid;
+        bad_ver.version = 1;
         assert_eq!(
-            bad_reserved.validate_layout(frame.len(), &test_limits()),
-            Err(FrameError::NonZeroReserved { actual: 1 })
+            bad_ver.validate_layout(22, &limits),
+            Err(FrameError::UnsupportedVersion { actual: 1 })
         );
 
-        let mut too_big_meta = base;
-        too_big_meta.metadata_len = 65;
+        // Check 2: any of the 7 reserved bytes non-zero.
+        for idx in 0..7 {
+            let mut bad_res = valid;
+            if let Some(slot) = bad_res.reserved.get_mut(idx) {
+                *slot = if idx == 6 { 0x80 } else { 0x01 };
+            }
+            assert_eq!(
+                bad_res.validate_layout(22, &limits),
+                Err(FrameError::NonZeroReserved {
+                    actual: bad_res.reserved
+                })
+            );
+        }
+
+        // Check 3: width / single-object cap exceeded (`payload_offset = 1 << 63` > `isize::MAX`)
+        // or incoherent route limits.
+        let mut bad_width = valid;
+        bad_width.payload_offset = u64::try_from(OBJECT_MAX)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
         assert_eq!(
-            too_big_meta.validate_layout(161, &test_limits()),
+            bad_width.validate_layout(22, &limits),
+            Err(FrameError::WidthExceeded)
+        );
+        let mut sum_overflow = valid;
+        sum_overflow.payload_offset = u64::try_from(OBJECT_MAX).unwrap_or(u64::MAX);
+        sum_overflow.payload_len = 1;
+        assert_eq!(
+            sum_overflow.validate_layout(22, &limits),
+            Err(FrameError::WidthExceeded)
+        );
+        let incoherent_limits = RouteLimits {
+            max_metadata_len: 64,
+            max_payload_len: 256,
+            payload_alignment: 0,
+        };
+        assert_eq!(
+            valid.validate_layout(22, &incoherent_limits),
+            Err(FrameError::WidthExceeded)
+        );
+
+        // Check 4: alignment zero, non-power-of-two, or below route minimum.
+        for bad_align in [0u64, 12u64, 8u64] {
+            let mut bad = valid;
+            bad.alignment = bad_align;
+            assert_eq!(
+                bad.validate_layout(22, &limits),
+                Err(FrameError::InvalidAlignment {
+                    actual: bad_align,
+                    min_alignment: 16,
+                })
+            );
+        }
+
+        // Check 5: payload overlaps metadata (`payload_offset < metadata_len`).
+        let mut overlap = valid;
+        overlap.payload_offset = 4;
+        assert_eq!(
+            overlap.validate_layout(22, &limits),
+            Err(FrameError::PayloadOverlapsMetadata {
+                metadata_len: 5,
+                payload_offset: 4,
+            })
+        );
+
+        // Check 6: empty metadata, metadata/payload exceeds max, slice exceeds max, extent exceeds
+        // slice, address wrap.
+        let mut empty_meta = valid;
+        empty_meta.metadata_len = 0;
+        assert_eq!(
+            empty_meta.validate_layout(22, &limits),
+            Err(FrameError::EmptyMetadata)
+        );
+
+        let mut big_meta = UProtocolShmHeader::new(65, 80, 6, 16);
+        assert_eq!(
+            big_meta.validate_layout(86, &limits),
             Err(FrameError::MetadataExceedsMax {
                 metadata_len: 65,
                 max_metadata_len: 64,
             })
         );
-
-        let mut too_big_payload = base;
-        too_big_payload.payload_len = 257;
+        big_meta.metadata_len = 5;
+        big_meta.payload_len = 257;
         assert_eq!(
-            too_big_payload.validate_layout(289, &test_limits()),
+            big_meta.validate_layout(320, &limits),
             Err(FrameError::PayloadExceedsMax {
                 payload_len: 257,
                 max_payload_len: 256,
             })
         );
 
-        let mut mismatch = base;
-        mismatch.payload_len = 95;
         assert_eq!(
-            mismatch.validate_layout(frame.len(), &test_limits()),
-            Err(FrameError::LengthMismatch {
-                declared_total: 127,
-                slice_len: 128,
-            })
-        );
-
-        assert_eq!(
-            base.validate_layout(321, &test_limits()),
+            valid.validate_layout(321, &limits),
             Err(FrameError::SliceExceedsRouteMax {
                 slice_len: 321,
                 max_frame_bytes: 320,
             })
         );
-
-        let layout = base
-            .validate_layout(frame.len(), &test_limits())
-            .map_err(|_| "expected valid layout")?;
-
-        let mut unexpected_crc = base;
-        unexpected_crc.flags = 0;
         assert_eq!(
-            unexpected_crc.verify_bytes(&frame, layout),
-            Err(FrameError::UnexpectedChecksum {
-                actual: base.frame_crc64
+            valid.validate_layout(21, &limits),
+            Err(FrameError::ExtentExceedsSlice {
+                payload_end: 22,
+                slice_len: 21,
             })
         );
-        unexpected_crc.frame_crc64 = 0;
-        assert_eq!(unexpected_crc.verify_bytes(&frame, layout), Ok(()));
+        assert_eq!(
+            valid.validate_mapped_layout(0x1000, usize::MAX - 10, 22, &limits),
+            Err(FrameError::AddressOverflow)
+        );
 
-        frame[40] ^= 0x04;
-        assert!(matches!(
-            base.verify_bytes(&frame, layout),
-            Err(FrameError::ChecksumMismatch { .. })
-        ));
+        // Check 7: null base or misaligned mapped payload address / offset.
+        assert_eq!(
+            valid.validate_mapped_layout(0x1000, 0, 22, &limits),
+            Err(FrameError::MisalignedPayload {
+                region_base: 0,
+                payload_offset: 16,
+                alignment: 16,
+            })
+        );
+        assert_eq!(
+            valid.validate_mapped_layout(0x1000, 0x2008, 22, &limits),
+            Err(FrameError::MisalignedPayload {
+                region_base: 0x2008,
+                payload_offset: 16,
+                alignment: 16,
+            })
+        );
+        let mut misaligned_offset = valid;
+        misaligned_offset.payload_offset = 12;
+        assert_eq!(
+            misaligned_offset.validate_layout(22, &limits),
+            Err(FrameError::MisalignedPayload {
+                region_base: 0,
+                payload_offset: 12,
+                alignment: 16,
+            })
+        );
+
+        // Precedence: Check 1 beats Check 5; Check 2 beats Check 4; Check 6 beats Check 7.
+        let mut prec_1_vs_5 = valid;
+        prec_1_vs_5.version = 0x55;
+        prec_1_vs_5.payload_offset = 4;
+        assert_eq!(
+            prec_1_vs_5.validate_layout(22, &limits),
+            Err(FrameError::UnsupportedVersion { actual: 0x55 })
+        );
+
+        let mut prec_2_vs_4 = valid;
+        prec_2_vs_4.reserved = [0, 0, 0, 0, 0, 0, 1];
+        prec_2_vs_4.alignment = 0;
+        assert_eq!(
+            prec_2_vs_4.validate_layout(22, &limits),
+            Err(FrameError::NonZeroReserved {
+                actual: [0, 0, 0, 0, 0, 0, 1]
+            })
+        );
+
+        let mut prec_6_vs_7 = valid;
+        prec_6_vs_7.payload_offset = 12;
+        prec_6_vs_7.payload_len = 11; // 12 + 11 = 23 > slice_len 22
+        assert_eq!(
+            prec_6_vs_7.validate_layout(22, &limits),
+            Err(FrameError::ExtentExceedsSlice {
+                payload_end: 23,
+                slice_len: 22,
+            })
+        );
+
+        // Tail bytes (`slice_len > payload_end`) are permitted and ignored.
+        let layout_with_tail = valid.validate_layout(40, &limits)?;
+        assert_eq!(layout_with_tail.payload_end, 22);
+
         Ok(())
     }
 }

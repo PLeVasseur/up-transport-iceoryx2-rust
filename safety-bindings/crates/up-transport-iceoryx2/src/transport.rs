@@ -31,6 +31,9 @@ use crate::header::{UProtocolShmHeader, ValidatedFrameLayout};
 /// Maximum valid Rust `Layout` byte size (`isize::MAX` as `usize` without signed casts).
 const MAX_LAYOUT_SIZE: usize = isize::MAX.unsigned_abs();
 
+/// Maximum representable power-of-two alignment (`2^(W - 1)`).
+const ALIGNMENT_MAX: usize = 1usize << (usize::BITS - 1);
+
 /// Upper bound on static pool buckets matching `iceoryx2_bb_lock_free::mpmc::unique_index_set`'s
 /// `capacity < 2^24 - 1` invariant.
 const MAX_POOL_BUCKETS: usize = (1usize << 24) - 2;
@@ -397,32 +400,44 @@ pub struct RouteLimits {
 }
 
 impl RouteLimits {
-    /// Returns `max_metadata_len + max_payload_len` without overflowing `usize` or `u32`.
+    /// Returns the worst-case byte-region extent (`align_up(max_metadata_len, payload_alignment)
+    /// + max_payload_len`) without overflowing `usize`, `isize::MAX`, or `u64`.
     #[must_use]
     pub fn max_frame_bytes_checked(&self) -> Option<usize> {
-        let _ = u32::try_from(self.max_metadata_len).ok()?;
-        let _ = u32::try_from(self.max_payload_len).ok()?;
-        self.max_metadata_len.checked_add(self.max_payload_len)
+        if !self.payload_alignment.is_power_of_two() || self.payload_alignment > ALIGNMENT_MAX {
+            return None;
+        }
+        let max_offset = checked_align_up(self.max_metadata_len, self.payload_alignment)?;
+        let total = max_offset.checked_add(self.max_payload_len)?;
+        if total > MAX_LAYOUT_SIZE {
+            return None;
+        }
+        let _ = u64::try_from(self.max_metadata_len).ok()?;
+        let _ = u64::try_from(max_offset).ok()?;
+        let _ = u64::try_from(self.max_payload_len).ok()?;
+        let _ = u64::try_from(total).ok()?;
+        let _ = u64::try_from(self.payload_alignment).ok()?;
+        Some(total)
     }
 
-    /// Validates that route limits are well-formed, fit wire header bounds, and produce a valid
-    /// checked `iceoryx2` chunk layout.
+    /// Validates that route limits are well-formed, enforce non-empty metadata (`v0`), fit wire
+    /// header bounds, and produce a valid checked `iceoryx2` chunk layout.
     pub fn validate(&self) -> Result<usize, TransportError> {
-        if !self.payload_alignment.is_power_of_two() {
+        if !self.payload_alignment.is_power_of_two() || self.payload_alignment > ALIGNMENT_MAX {
             return Err(TransportError::InvalidConfig(
-                "payload_alignment must be a power of two",
+                "payload_alignment must be a power of two within target alignment bounds",
+            ));
+        }
+        if self.max_metadata_len == 0 {
+            return Err(TransportError::InvalidConfig(
+                "max_metadata_len must be at least 1 byte for v0 headers",
             ));
         }
         let max_bytes = self
             .max_frame_bytes_checked()
             .ok_or(TransportError::InvalidConfig(
-                "route frame limits exceed u32/usize bounds",
+                "route frame limits exceed v0/usize Layout bounds",
             ))?;
-        if max_bytes == 0 {
-            return Err(TransportError::InvalidConfig(
-                "max_metadata_len + max_payload_len must be at least 1 byte",
-            ));
-        }
         let _ = validate_chunk_layout(
             &ChunkLayoutSpec::for_requested(self.payload_alignment),
             max_bytes,
@@ -455,7 +470,12 @@ pub struct ShmServiceConfig<'a> {
 }
 
 impl<'a> ShmServiceConfig<'a> {
-    /// Creates a conservative default configuration for a bounded SHM route.
+    /// Creates a conservative default configuration for a bounded serialized SHM route.
+    ///
+    /// Defaults to `payload_alignment = 1` so serialized routes place the payload immediately
+    /// after metadata (`payload_offset == metadata_len`, zero gap) without violating `v0` Check 7
+    /// on odd metadata lengths. Call [`Self::with_payload_alignment`] for aligned zero-copy
+    /// payload routes.
     #[must_use]
     pub const fn new(
         service_name: &'a str,
@@ -468,7 +488,7 @@ impl<'a> ShmServiceConfig<'a> {
             limits: RouteLimits {
                 max_metadata_len,
                 max_payload_len,
-                payload_alignment: 8,
+                payload_alignment: 1,
             },
             max_publishers: 4,
             max_subscribers: 8,
@@ -625,6 +645,11 @@ fn open_service(
     // existing service may enforce a larger alignment than the caller requested.
     let effective_spec =
         ChunkLayoutSpec::from_message_type_details(service.static_config().message_type_details());
+    if effective_spec.payload_align < config.limits.payload_alignment {
+        return Err(TransportError::InvalidConfig(
+            "existing service payload_alignment is smaller than requested route alignment",
+        ));
+    }
     let _ = validate_chunk_layout(&effective_spec, max_frame_bytes)?;
 
     Ok((node, service, max_frame_bytes))
@@ -633,11 +658,12 @@ fn open_service(
 /// Receipt returned after a loaned sample is handed to iceoryx2 for delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublishReceipt {
-    /// Sequence number stamped in the published header.
+    /// Sender-local monotonic sequence number assigned on loan (not carried in the `v0` wire
+    /// header).
     pub frame_seq: u64,
     /// Number of connected subscribers iceoryx2 reported delivering the sample to.
     pub delivered_subscribers: usize,
-    /// Complete 40-byte header written into the sample prior to send.
+    /// Complete 40-byte `v0` header written into the sample prior to send.
     pub header: UProtocolShmHeader,
 }
 
@@ -650,20 +676,23 @@ pub struct PublishReceipt {
 /// is invoked, the frame is never mutated again.
 pub struct LoanedFrame {
     sample: Option<SampleMut<ipc::Service, [u8], UProtocolShmHeader>>,
-    encoding_id: u16,
+    limits: RouteLimits,
     frame_seq: u64,
     metadata_len: usize,
+    payload_offset: usize,
     payload_len: usize,
+    alignment: usize,
 }
 
 impl fmt::Debug for LoanedFrame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LoanedFrame")
             .field("armed", &self.sample.is_some())
-            .field("encoding_id", &self.encoding_id)
             .field("frame_seq", &self.frame_seq)
             .field("metadata_len", &self.metadata_len)
+            .field("payload_offset", &self.payload_offset)
             .field("payload_len", &self.payload_len)
+            .field("alignment", &self.alignment)
             .finish()
     }
 }
@@ -682,47 +711,98 @@ impl LoanedFrame {
         }
     }
 
-    /// Returns the mutable payload slice (`metadata_len..metadata_len + payload_len`) inside shared memory.
+    /// Returns the mutable payload slice (`payload_offset..payload_offset + payload_len`) inside
+    /// shared memory.
     #[must_use]
     pub fn payload_mut(&mut self) -> &mut [u8] {
-        let end = self.metadata_len.saturating_add(self.payload_len);
+        let end = self.payload_offset.saturating_add(self.payload_len);
         if let Some(ref mut sample) = self.sample {
             sample
                 .payload_mut()
-                .get_mut(self.metadata_len..end)
+                .get_mut(self.payload_offset..end)
                 .unwrap_or(&mut [])
         } else {
             &mut []
         }
     }
 
-    /// Returns the sequence number assigned to this loaned frame.
+    /// Returns the sender-local monotonic sequence number assigned to this loaned frame.
     #[must_use]
     pub const fn frame_seq(&self) -> u64 {
         self.frame_seq
     }
 
-    /// Stamps the validated [`UProtocolShmHeader`] (including CRC-64/XZ) and sends the sample.
+    /// Returns the aligned byte offset of the payload within the byte region.
+    #[must_use]
+    pub const fn payload_offset(&self) -> usize {
+        self.payload_offset
+    }
+
+    /// Returns the power-of-two payload alignment declared for this frame.
+    #[must_use]
+    pub const fn alignment(&self) -> usize {
+        self.alignment
+    }
+
+    /// Zeroes any alignment gap `[metadata_len..payload_offset)` and tail bytes, validates the
+    /// complete `v0` [`UProtocolShmHeader`] (Checks 0..7 including `payload_offset % alignment == 0`
+    /// and mapped payload address alignment) BEFORE taking ownership from `self.sample`, stamps
+    /// the header, and sends the sample.
     ///
-    /// Consumes `self` so no bytes can be mutated after handoff to iceoryx2.
+    /// If any pre-send check fails, `self` is dropped with `self.sample` intact so
+    /// [`LoanedFrame::drop`] volatile-scrubs the entire slot and header. Once handed off to
+    /// iceoryx2, the sample is never mutated again.
     pub fn send(mut self) -> Result<PublishReceipt, TransportError> {
-        let total_len = self
-            .metadata_len
+        let payload_end = self
+            .payload_offset
             .checked_add(self.payload_len)
             .ok_or(TransportError::LengthOverflow)?;
 
-        let header = {
-            let sample = self.sample.as_ref().ok_or(TransportError::SendFailed)?;
-            let bytes = sample.payload();
-            let metadata = bytes
-                .get(..self.metadata_len)
-                .ok_or(TransportError::LengthOverflow)?;
-            let payload = bytes
-                .get(self.metadata_len..total_len)
-                .ok_or(TransportError::LengthOverflow)?;
-            UProtocolShmHeader::with_crc64(self.encoding_id, self.frame_seq, metadata, payload)
-                .ok_or(TransportError::LengthOverflow)?
-        };
+        if self.metadata_len == 0 {
+            return Err(TransportError::EmptyMetadata);
+        }
+        if !self.alignment.is_power_of_two()
+            || self.payload_offset < self.metadata_len
+            || !self.payload_offset.is_multiple_of(self.alignment)
+        {
+            return Err(FrameError::MisalignedPayload {
+                region_base: 0,
+                payload_offset: self.payload_offset,
+                alignment: self.alignment,
+            }
+            .into());
+        }
+
+        let header = UProtocolShmHeader::new(
+            u64::try_from(self.metadata_len).map_err(|_| TransportError::LengthOverflow)?,
+            u64::try_from(self.payload_offset).map_err(|_| TransportError::LengthOverflow)?,
+            u64::try_from(self.payload_len).map_err(|_| TransportError::LengthOverflow)?,
+            u64::try_from(self.alignment).map_err(|_| TransportError::LengthOverflow)?,
+        );
+
+        {
+            let sample = self.sample.as_mut().ok_or(TransportError::SendFailed)?;
+            let header_base = core::ptr::from_ref(sample.user_header()).addr();
+            let region_len = sample.payload().len();
+            let region_base = sample.payload().as_ptr().addr();
+
+            let _ = header.validate_mapped_layout(
+                header_base,
+                region_base,
+                region_len,
+                &self.limits,
+            )?;
+
+            // `dsn~up-transport-iceoryx2-zeroed-bytes~1`: explicitly zero any alignment gap
+            // `[metadata_len..payload_offset)` and any trailing tail `[payload_end..region_len)`.
+            let bytes = sample.payload_mut();
+            if let Some(gap) = bytes.get_mut(self.metadata_len..self.payload_offset) {
+                gap.fill(0);
+            }
+            if let Some(tail) = bytes.get_mut(payload_end..) {
+                tail.fill(0);
+            }
+        }
 
         let mut sample = self.sample.take().ok_or(TransportError::SendFailed)?;
         *sample.user_header_mut() = header;
@@ -758,6 +838,7 @@ pub struct Iceoryx2ShmPublisher {
     publisher: Publisher<ipc::Service, [u8], UProtocolShmHeader>,
     _node: Node<ipc::Service>,
     limits: RouteLimits,
+    max_frame_bytes: usize,
     next_seq: u64,
 }
 
@@ -765,6 +846,7 @@ impl fmt::Debug for Iceoryx2ShmPublisher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Iceoryx2ShmPublisher")
             .field("limits", &self.limits)
+            .field("max_frame_bytes", &self.max_frame_bytes)
             .field("next_seq", &self.next_seq)
             .finish()
     }
@@ -797,19 +879,24 @@ impl Iceoryx2ShmPublisher {
             publisher,
             _node: node,
             limits: config.limits,
+            max_frame_bytes,
             next_seq: 0,
         })
     }
 
-    /// Loans an initialized shared-memory frame of exact size `metadata_len + payload_len`.
+    /// Loans an initialized shared-memory frame covering `payload_offset + payload_len`, where
+    /// `payload_offset = checked_align_up(metadata_len, limits.payload_alignment)`.
     ///
-    /// All bytes are zero-initialized prior to handing out mutable views.
+    /// All bytes (including any alignment gap `[metadata_len..payload_offset)`) are
+    /// zero-initialized prior to handing out mutable views.
     pub fn loan_frame(
         &mut self,
-        encoding_id: u16,
         metadata_len: usize,
         payload_len: usize,
     ) -> Result<LoanedFrame, TransportError> {
+        if metadata_len == 0 {
+            return Err(TransportError::EmptyMetadata);
+        }
         if metadata_len > self.limits.max_metadata_len {
             return Err(TransportError::MetadataExceedsMax {
                 metadata_len,
@@ -822,9 +909,16 @@ impl Iceoryx2ShmPublisher {
                 max_payload_len: self.limits.max_payload_len,
             });
         }
-        let total_len = metadata_len
+
+        let alignment = self.limits.payload_alignment;
+        let payload_offset =
+            checked_align_up(metadata_len, alignment).ok_or(TransportError::LengthOverflow)?;
+        let total_len = payload_offset
             .checked_add(payload_len)
             .ok_or(TransportError::LengthOverflow)?;
+        if total_len > self.max_frame_bytes {
+            return Err(TransportError::LengthOverflow);
+        }
         let next_after = self
             .next_seq
             .checked_add(1)
@@ -835,26 +929,44 @@ impl Iceoryx2ShmPublisher {
             .loan_slice(total_len)
             .map_err(|_| TransportError::LoanFailed)?;
 
+        let region_base = sample.payload().as_ptr().addr();
+        let aligned_ok = sample.payload().len() >= total_len
+            && payload_offset.is_multiple_of(alignment)
+            && region_base != 0
+            && region_base
+                .checked_add(payload_offset)
+                .is_some_and(|addr| addr != 0 && addr.is_multiple_of(alignment));
+        if !aligned_ok {
+            return Err(FrameError::MisalignedPayload {
+                region_base,
+                payload_offset,
+                alignment,
+            }
+            .into());
+        }
+
         let frame_seq = self.next_seq;
         self.next_seq = next_after;
 
         Ok(LoanedFrame {
             sample: Some(sample),
-            encoding_id,
+            limits: self.limits,
             frame_seq,
             metadata_len,
+            payload_offset,
             payload_len,
+            alignment,
         })
     }
 
-    /// Loans a shared-memory slice, writes `metadata || payload`, stamps the header, and sends.
+    /// Loans a shared-memory slice, writes `metadata` and `payload` (with any alignment gap
+    /// zeroed), stamps the `v0` header, and sends.
     pub fn publish(
         &mut self,
-        encoding_id: u16,
         metadata: &[u8],
         payload: &[u8],
     ) -> Result<PublishReceipt, TransportError> {
-        let mut loan = self.loan_frame(encoding_id, metadata.len(), payload.len())?;
+        let mut loan = self.loan_frame(metadata.len(), payload.len())?;
         loan.metadata_mut().copy_from_slice(metadata);
         loan.payload_mut().copy_from_slice(payload);
         loan.send()
@@ -873,7 +985,7 @@ impl Iceoryx2ShmPublisher {
         self.limits
     }
 
-    /// Returns the next frame sequence number that will be assigned.
+    /// Returns the next sender-local monotonic frame sequence number that will be assigned.
     #[must_use]
     pub const fn next_frame_seq(&self) -> u64 {
         self.next_seq
@@ -903,13 +1015,19 @@ impl fmt::Debug for ReceivedSample {
 }
 
 impl ReceivedSample {
-    /// Returns the validated 40-byte [`UProtocolShmHeader`].
+    /// Returns the validated 40-byte `v0` [`UProtocolShmHeader`].
     #[must_use]
     pub const fn header(&self) -> &UProtocolShmHeader {
         &self.header
     }
 
-    /// Returns the validated metadata slice borrowed from the underlying shared-memory sample.
+    /// Returns the validated byte-region layout extracted from the header.
+    #[must_use]
+    pub const fn layout(&self) -> ValidatedFrameLayout {
+        self.layout
+    }
+
+    /// Returns the validated metadata slice (`0..metadata_len`) borrowed from shared memory.
     #[must_use]
     pub fn metadata(&self) -> &[u8] {
         self.sample
@@ -918,21 +1036,25 @@ impl ReceivedSample {
             .unwrap_or(&[])
     }
 
-    /// Returns the validated payload slice borrowed from the underlying shared-memory sample.
+    /// Returns the validated payload slice (`payload_offset..payload_end`) borrowed from shared
+    /// memory.
     #[must_use]
     pub fn payload(&self) -> &[u8] {
         self.sample
             .payload()
-            .get(self.layout.metadata_len..self.layout.total_len)
+            .get(self.layout.payload_offset..self.layout.payload_end)
             .unwrap_or(&[])
     }
 
-    /// Returns the full validated `metadata || payload` slice borrowed from the sample.
+    /// Returns the validated occupied byte-region prefix (`0..payload_end`, i.e.,
+    /// `metadata || gap || payload`) borrowed from the sample without any trailing tail.
+    ///
+    /// Gap bytes carry no semantic meaning and are not inspected on receive.
     #[must_use]
     pub fn frame_bytes(&self) -> &[u8] {
         self.sample
             .payload()
-            .get(..self.layout.total_len)
+            .get(..self.layout.payload_end)
             .unwrap_or(&[])
     }
 
@@ -977,11 +1099,12 @@ impl Iceoryx2ShmSubscriber {
         })
     }
 
-    /// Polls one sample from iceoryx2, validating transport length, header, and integrity before
-    /// exposing any byte slice.
+    /// Polls one sample from iceoryx2, running all `v0` validation Checks 0 through 7 in exact
+    /// `UPProtocol.Spec.Transport.Iceoryx2` order before exposing any byte slice.
     ///
+    /// Peer-supplied slice lengths are checked against route limits BEFORE forming `&[u8]`.
     /// Invalid samples are rejected with [`TransportError::InvalidFrame`] without panicking and
-    /// their owned `Sample` is dropped immediately.
+    /// their owned `Sample` is dropped immediately without mutating any shared-memory bytes.
     pub fn receive(&self) -> Result<Option<ReceivedSample>, TransportError> {
         let Some(sample) = self
             .subscriber
@@ -991,16 +1114,34 @@ impl Iceoryx2ShmSubscriber {
             return Ok(None);
         };
 
-        // Check peer-supplied slice length from iceoryx2's header BEFORE forming a `&[u8]` slice.
+        let _ = self
+            .limits
+            .max_frame_bytes_checked()
+            .ok_or(FrameError::WidthExceeded)?;
+
+        // Check 0: header storage extent and alignment.
+        let header_ref = sample.user_header();
+        let header_base = core::ptr::from_ref(header_ref).addr();
+        UProtocolShmHeader::validate_header_storage(header_base, crate::header::HEADER_SIZE)?;
+        let header = *header_ref;
+
+        // Checks 1..6a: validate header fields and peer-supplied element count BEFORE calling
+        // `sample.payload()` to form a `&[u8]` slice.
         let raw_elements = sample.header().number_of_elements();
-        let slice_len = usize::try_from(raw_elements)
-            .map_err(|_| FrameError::SliceLengthUnrepresentable { raw_elements })?;
+        let (layout, slice_len) =
+            header.validate_header_and_extent_raw(raw_elements, &self.limits)?;
 
-        let header = *sample.user_header();
-        let layout = header.validate_layout(slice_len, &self.limits)?;
-
-        // Layout and bounds passed; now read the bounded byte region and verify checksum.
-        header.verify_bytes(sample.payload(), layout)?;
+        // Bounds passed; now form the bounded byte region and run Check 6b + Check 7.
+        let region = sample.payload();
+        if region.len() != slice_len {
+            return Err(FrameError::ExtentExceedsSlice {
+                payload_end: layout.payload_end,
+                slice_len: region.len(),
+            }
+            .into());
+        }
+        let region_base = region.as_ptr().addr();
+        UProtocolShmHeader::validate_mapped_address(region_base, layout)?;
 
         Ok(Some(ReceivedSample {
             sample,
@@ -1072,13 +1213,13 @@ mod tests {
             Err(TransportError::InvalidConfig(_))
         ));
 
-        let zero_total = RouteLimits {
+        let zero_meta = RouteLimits {
             max_metadata_len: 0,
-            max_payload_len: 0,
-            payload_alignment: 8,
+            max_payload_len: 16,
+            payload_alignment: 1,
         };
         assert!(matches!(
-            zero_total.validate(),
+            zero_meta.validate(),
             Err(TransportError::InvalidConfig(_))
         ));
 
@@ -1087,6 +1228,16 @@ mod tests {
             empty_name.validate(),
             Err(TransportError::InvalidConfig(_))
         ));
+
+        // Default serialized route uses payload_alignment = 1 so odd metadata needs zero gap.
+        let default_cfg = ShmServiceConfig::new("uprotocol/v0/default", 51, 96);
+        assert_eq!(default_cfg.limits.payload_alignment, 1);
+        assert_eq!(default_cfg.limits.max_frame_bytes_checked(), Some(147));
+
+        // Aligned route accounts for worst-case alignment gap (`align_up(5, 16) + 6 = 22`).
+        let aligned_cfg =
+            ShmServiceConfig::new("uprotocol/v0/aligned", 5, 6).with_payload_alignment(16);
+        assert_eq!(aligned_cfg.limits.max_frame_bytes_checked(), Some(22));
     }
 
     #[test]
@@ -1100,9 +1251,8 @@ mod tests {
 
         let root = temp_root("reject-req");
 
-        // AST-14 P0 reproducer: payload_alignment = 1usize << 62 with 1-byte max payload rounds
-        // headers + 1 byte to 2^62 each, summing to 2^63 > isize::MAX.
-        let cfg_half = ShmServiceConfig::new("uprotocol/v1/reject/half", 0, 1)
+        // AST-14 P0 reproducer: payload_alignment = 1usize << 62 overflows chunk layout bounds.
+        let cfg_half = ShmServiceConfig::new("uprotocol/v0/reject/half", 1, 0)
             .with_root_path(&root)
             .with_payload_alignment(HALF_USIZE_ALIGN);
         assert!(matches!(
@@ -1123,7 +1273,7 @@ mod tests {
         ));
 
         // Top-bit alignment (1usize << 63 on 64-bit) overflows chunk layout and violates Layout.
-        let cfg_top = ShmServiceConfig::new("uprotocol/v1/reject/top", 0, 1)
+        let cfg_top = ShmServiceConfig::new("uprotocol/v0/reject/top", 1, 0)
             .with_root_path(&root)
             .with_payload_alignment(TOP_BIT_ALIGN);
         assert!(matches!(
@@ -1135,24 +1285,25 @@ mod tests {
             Err(TransportError::InvalidConfig(_))
         ));
 
-        // 1usize << 61 with 1 byte yields a 2^62 single chunk, which fits Layout alone, yet
-        // multiplying by the preallocated static segment sample count (>= 3) exceeds isize::MAX.
-        let cfg_quarter = ShmServiceConfig::new("uprotocol/v1/reject/quarter", 0, 1)
-            .with_root_path(&root)
-            .with_payload_alignment(QUARTER_USIZE_ALIGN);
-        assert!(cfg_quarter.limits.validate().is_ok());
+        // Single-chunk layout fits `isize::MAX` alone (`1 << 60` bytes at alignment 1), yet
+        // multiplying by the preallocated static segment sample count exceeds `isize::MAX`.
+        let single_chunk_huge = 1usize << (usize::BITS - 4);
+        let cfg_segment_overflow =
+            ShmServiceConfig::new("uprotocol/v0/reject/segment", 1, single_chunk_huge)
+                .with_root_path(&root);
+        assert!(cfg_segment_overflow.limits.validate().is_ok());
         assert!(matches!(
-            cfg_quarter.validate(),
+            cfg_segment_overflow.validate(),
             Err(TransportError::InvalidConfig(_))
         ));
         assert!(matches!(
-            Iceoryx2ShmPublisher::open_or_create(&cfg_quarter),
+            Iceoryx2ShmPublisher::open_or_create(&cfg_segment_overflow),
             Err(TransportError::InvalidConfig(_))
         ));
 
         // Zero and non-power-of-two alignments rejected live before node/service/publisher creation.
         for bad_align in [0usize, 3, 6, 12, usize::MAX] {
-            let cfg_bad = ShmServiceConfig::new("uprotocol/v1/reject/nonpow2", 0, 16)
+            let cfg_bad = ShmServiceConfig::new("uprotocol/v0/reject/nonpow2", 1, 16)
                 .with_root_path(&root)
                 .with_payload_alignment(bad_align);
             assert!(matches!(
@@ -1168,7 +1319,7 @@ mod tests {
             usize::MAX,
         ] {
             let cfg_huge =
-                ShmServiceConfig::new("uprotocol/v1/reject/huge-payload", 0, huge_payload)
+                ShmServiceConfig::new("uprotocol/v0/reject/huge-payload", 1, huge_payload)
                     .with_root_path(&root);
             assert!(matches!(
                 cfg_huge.limits.validate(),
@@ -1180,11 +1331,12 @@ mod tests {
             ));
         }
 
-        // u32::MAX payload with large power-of-two alignment passes u32 check, caught by chunk layout.
+        // u32::MAX payload with large power-of-two alignment passes max_frame_bytes_checked,
+        // caught by checked chunk layout validation.
         #[cfg(target_pointer_width = "64")]
         {
             let max_u32 = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
-            let cfg_u32_huge = ShmServiceConfig::new("uprotocol/v1/reject/u32-align", 0, max_u32)
+            let cfg_u32_huge = ShmServiceConfig::new("uprotocol/v0/reject/u32-align", 1, max_u32)
                 .with_root_path(&root)
                 .with_payload_alignment(1usize << 31);
             assert!(cfg_u32_huge.limits.max_frame_bytes_checked().is_some());
@@ -1331,8 +1483,8 @@ mod tests {
                 .map_err(|_| TransportError::NodeCreateFailed)?;
 
             // Case 1: Pre-existing service specifies payload_alignment = 1usize << 62 while the
-            // caller opens it with a normal, valid 8-byte alignment request.
-            let svc_half_name = "uprotocol/v1/unit/existing_half_align";
+            // caller opens it with a normal, valid 1-byte alignment request.
+            let svc_half_name = "uprotocol/v0/unit/existing_half_align";
             let raw_half_name =
                 ServiceName::new(svc_half_name).map_err(|_| TransportError::InvalidServiceName)?;
             let raw_half_align = Alignment::new(HALF_USIZE_ALIGN)
@@ -1350,7 +1502,7 @@ mod tests {
                 .create()
                 .map_err(|_| TransportError::ServiceOpenOrCreateFailed)?;
 
-            let caller_half_cfg = ShmServiceConfig::new(svc_half_name, 0, 1).with_root_path(&root);
+            let caller_half_cfg = ShmServiceConfig::new(svc_half_name, 1, 0).with_root_path(&root);
             assert!(caller_half_cfg.validate().is_ok());
             assert!(matches!(
                 Iceoryx2ShmPublisher::open_or_create(&caller_half_cfg),
@@ -1364,7 +1516,7 @@ mod tests {
             // Case 2: Pre-existing service specifies payload_alignment = 1usize << 61. Single-chunk
             // layout for 1 byte is 2^62 (valid alone), so publisher creation MUST still reject it
             // via the effective static segment layout check before `publisher_builder().create()`.
-            let svc_quarter_name = "uprotocol/v1/unit/existing_quarter_align";
+            let svc_quarter_name = "uprotocol/v0/unit/existing_quarter_align";
             let raw_quarter_name = ServiceName::new(svc_quarter_name)
                 .map_err(|_| TransportError::InvalidServiceName)?;
             let raw_quarter_align = Alignment::new(QUARTER_USIZE_ALIGN)
@@ -1383,7 +1535,7 @@ mod tests {
                 .map_err(|_| TransportError::ServiceOpenOrCreateFailed)?;
 
             let caller_quarter_cfg =
-                ShmServiceConfig::new(svc_quarter_name, 0, 1).with_root_path(&root);
+                ShmServiceConfig::new(svc_quarter_name, 1, 0).with_root_path(&root);
             assert!(caller_quarter_cfg.validate().is_ok());
             // Single-chunk layout (2^62) passes `open_service`, so rejection MUST come from
             // `validate_effective_publisher_layout` checking the effective static segment size.
@@ -1394,8 +1546,8 @@ mod tests {
             ));
 
             // Case 3: Pre-existing service specifies a larger but valid 64-byte alignment while the
-            // caller requests default 8-byte alignment; publisher and subscriber succeed cleanly.
-            let svc_valid_name = "uprotocol/v1/unit/existing_align64";
+            // caller requests default 1-byte alignment; publisher and subscriber succeed cleanly.
+            let svc_valid_name = "uprotocol/v0/unit/existing_align64";
             let raw_valid_name =
                 ServiceName::new(svc_valid_name).map_err(|_| TransportError::InvalidServiceName)?;
             let raw_valid_align = Alignment::new(64)
@@ -1419,7 +1571,7 @@ mod tests {
             let mut pub_port = Iceoryx2ShmPublisher::open_or_create(&caller_valid_cfg)?;
             pub_port.update_connections()?;
             sub.update_connections()?;
-            let receipt = pub_port.publish(0x0010, b"meta", b"payload")?;
+            let receipt = pub_port.publish(b"meta", b"payload")?;
             assert_eq!(receipt.delivered_subscribers, 1);
             let sample = sub.receive()?.ok_or(TransportError::ReceiveFailed)?;
             assert_eq!(sample.metadata(), b"meta");
@@ -1440,7 +1592,7 @@ mod tests {
             .unwrap_or(0);
         let root = format!("/tmp/up-iox2-unit-{}-{}", std::process::id(), nanos);
         let cfg =
-            ShmServiceConfig::new("uprotocol/v1/unit/roundtrip", 64, 256).with_root_path(&root);
+            ShmServiceConfig::new("uprotocol/v0/unit/roundtrip", 64, 256).with_root_path(&root);
 
         let result = (|| -> Result<(), TransportError> {
             let sub = Iceoryx2ShmSubscriber::open_or_create(&cfg)?;
@@ -1448,28 +1600,40 @@ mod tests {
             pub_port.update_connections()?;
             sub.update_connections()?;
 
+            // Empty metadata is rejected fail-closed on transmit (`v0` requires `metadata_len > 0`).
+            assert_eq!(
+                pub_port.loan_frame(0, 16).err(),
+                Some(TransportError::EmptyMetadata)
+            );
+            assert_eq!(
+                pub_port.publish(&[], b"payload").err(),
+                Some(TransportError::EmptyMetadata)
+            );
+
             // Unsent loan must not deliver anything and must wipe bytes on drop.
             {
-                let mut unsent = pub_port.loan_frame(0x0001, 16, 32)?;
+                let mut unsent = pub_port.loan_frame(16, 32)?;
                 unsent.metadata_mut().fill(0xFE);
                 unsent.payload_mut().fill(0xED);
                 assert_eq!(unsent.frame_seq(), 0);
             }
             assert!(sub.receive()?.is_none());
 
-            // Real publish with 128-byte serialized frame (32B metadata + 96B payload).
-            let mut meta = [0u8; 32];
+            // Default serialized route (`alignment = 1`) handles odd 51-byte metadata with zero gap
+            // (`REC-02` Defect #2).
+            let mut meta = [0u8; 51];
             for (idx, b) in meta.iter_mut().enumerate() {
-                *b = u8::try_from(idx).unwrap_or(0);
+                *b = u8::try_from(idx.wrapping_add(1)).unwrap_or(1);
             }
-            let mut payload = [0u8; 96];
+            let mut payload = [0u8; 77];
             for (idx, b) in payload.iter_mut().enumerate() {
                 *b = u8::try_from(idx.wrapping_mul(3) & 0xFF).unwrap_or(0);
             }
 
-            let receipt = pub_port.publish(0x0007, &meta, &payload)?;
+            let receipt = pub_port.publish(&meta, &payload)?;
             assert_eq!(receipt.frame_seq, 1);
             assert_eq!(receipt.delivered_subscribers, 1);
+            assert_eq!(receipt.header, UProtocolShmHeader::new(51, 51, 77, 1));
 
             let received = sub.receive()?.ok_or(TransportError::ReceiveFailed)?;
             assert_eq!(received.header(), &receipt.header);
@@ -1479,13 +1643,184 @@ mod tests {
             assert_ne!(received.origin_publisher_id(), 0);
 
             // Empty payload (metadata-only frame) roundtrips cleanly.
-            let empty_receipt = pub_port.publish(0x0008, &meta, &[])?;
-            assert_eq!(empty_receipt.header.metadata_len, 32);
-            assert_eq!(empty_receipt.header.payload_len, 0);
+            let empty_receipt = pub_port.publish(&meta, &[])?;
+            assert_eq!(empty_receipt.header, UProtocolShmHeader::new(51, 51, 0, 1));
             let empty_rx = sub.receive()?.ok_or(TransportError::ReceiveFailed)?;
             assert_eq!(empty_rx.metadata(), &meta);
             assert_eq!(empty_rx.payload(), &[]);
-            assert_eq!(empty_rx.frame_bytes().len(), 32);
+            assert_eq!(empty_rx.frame_bytes().len(), 51);
+
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&root);
+        result
+    }
+
+    #[test]
+    fn aligned_gap_route_zeroes_gap_aligns_payload_and_matches_v0_golden(
+    ) -> Result<(), TransportError> {
+        let root = temp_root("aligned-gap");
+        let cfg = ShmServiceConfig::new("uprotocol/v0/unit/aligned_gap", 5, 6)
+            .with_root_path(&root)
+            .with_payload_alignment(16);
+
+        let result = (|| -> Result<(), TransportError> {
+            let sub = Iceoryx2ShmSubscriber::open_or_create(&cfg)?;
+            let mut pub_port = Iceoryx2ShmPublisher::open_or_create(&cfg)?;
+            pub_port.update_connections()?;
+            sub.update_connections()?;
+
+            let meta = [0x4Du8, 0x45, 0x54, 0x41, 0x05];
+            let payload = [0xDEu8, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE];
+            let expected_region: [u8; 22] = [
+                0x4D, 0x45, 0x54, 0x41, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE,
+            ];
+
+            // Pre-dirty the alignment gap bytes directly on the underlying sample before send to
+            // prove `LoanedFrame::send` actively zeroes `[metadata_len..payload_offset)`.
+            let mut loan = pub_port.loan_frame(meta.len(), payload.len())?;
+            assert_eq!(loan.payload_offset(), 16);
+            assert_eq!(loan.alignment(), 16);
+            loan.metadata_mut().copy_from_slice(&meta);
+            loan.payload_mut().copy_from_slice(&payload);
+            if let Some(raw_sample) = loan.sample.as_mut() {
+                if let Some(gap) = raw_sample.payload_mut().get_mut(5..16) {
+                    gap.fill(0xCC);
+                }
+            }
+            let receipt = loan.send()?;
+            assert_eq!(receipt.delivered_subscribers, 1);
+            assert_eq!(receipt.header, UProtocolShmHeader::new(5, 16, 6, 16));
+
+            #[cfg(target_endian = "little")]
+            {
+                let expected_hdr_le: [u8; 40] = [
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00, // version=0, reserved=[0; 7]
+                    0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // metadata_len=5
+                    0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // payload_offset=16
+                    0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // payload_len=6
+                    0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // alignment=16
+                ];
+                assert_eq!(receipt.header.to_native_bytes(), expected_hdr_le);
+            }
+
+            let rx = sub.receive()?.ok_or(TransportError::ReceiveFailed)?;
+            assert_eq!(rx.header(), &receipt.header);
+            assert_eq!(rx.metadata(), &meta);
+            assert_eq!(rx.payload(), &payload);
+            assert_eq!(rx.frame_bytes(), &expected_region);
+            assert!(rx.payload().as_ptr().addr().is_multiple_of(16));
+
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&root);
+        result
+    }
+
+    #[test]
+    fn nonminimal_nonzero_gap_and_tail_accepted_and_legacy_v1_type_name_rejected(
+    ) -> Result<(), TransportError> {
+        use iceoryx2::prelude::ZeroCopySend;
+
+        // SAFETY: Test-only `#[repr(C)]` POD struct matching the retired `.v1` (`UPS1`) type name
+        // to prove `iceoryx2 0.11.0` rejects incompatible peers at service open time.
+        #[allow(unsafe_code)]
+        #[repr(C)]
+        #[derive(Debug, Clone, Copy, Default, ZeroCopySend)]
+        #[type_name("uprotocol.shm.UProtocolShmHeader.v1")]
+        struct LegacyV1Header {
+            raw: [u64; 5],
+        }
+
+        let root = temp_root("v0-interop");
+        let result = (|| -> Result<(), TransportError> {
+            let mut iox_cfg = Config::default();
+            let root_path =
+                Path::new(root.as_bytes()).map_err(|_| TransportError::InvalidRootPath)?;
+            iox_cfg.global.set_root_path(&root_path);
+            let raw_node = NodeBuilder::new()
+                .config(&iox_cfg)
+                .signal_handling_mode(SignalHandlingMode::Disabled)
+                .create::<ipc::Service>()
+                .map_err(|_| TransportError::NodeCreateFailed)?;
+
+            // 1. Legacy `.v1` service MUST be rejected by both `v0` publisher and subscriber.
+            let v1_name = "uprotocol/v0/unit/legacy_v1_peer";
+            let raw_v1_name =
+                ServiceName::new(v1_name).map_err(|_| TransportError::InvalidServiceName)?;
+            let _v1_svc = raw_node
+                .service_builder(&raw_v1_name)
+                .publish_subscribe::<[u8]>()
+                .user_header::<LegacyV1Header>()
+                .create()
+                .map_err(|_| TransportError::ServiceOpenOrCreateFailed)?;
+
+            let v0_cfg = ShmServiceConfig::new(v1_name, 32, 96).with_root_path(&root);
+            assert_eq!(
+                Iceoryx2ShmPublisher::open_or_create(&v0_cfg).err(),
+                Some(TransportError::ServiceOpenOrCreateFailed)
+            );
+            assert_eq!(
+                Iceoryx2ShmSubscriber::open_or_create(&v0_cfg).err(),
+                Some(TransportError::ServiceOpenOrCreateFailed)
+            );
+
+            // 2. Non-minimal gap filled with `0xCC` + non-zero `0xEE` tail (`v0_nonminimal_gap`:
+            // meta=5, offset=32, payload=6, align=16, slice_len=42) MUST be accepted on receive.
+            let gap_svc_name = "uprotocol/v0/unit/nonminimal_gap";
+            let gap_cfg = ShmServiceConfig::new(gap_svc_name, 64, 256)
+                .with_root_path(&root)
+                .with_payload_alignment(16);
+            let sub = Iceoryx2ShmSubscriber::open_or_create(&gap_cfg)?;
+
+            let raw_gap_name =
+                ServiceName::new(gap_svc_name).map_err(|_| TransportError::InvalidServiceName)?;
+            let raw_gap_svc = raw_node
+                .service_builder(&raw_gap_name)
+                .publish_subscribe::<[u8]>()
+                .user_header::<UProtocolShmHeader>()
+                .open()
+                .map_err(|_| TransportError::ServiceOpenOrCreateFailed)?;
+            let raw_pub = raw_gap_svc
+                .publisher_builder()
+                .initial_max_slice_len(320)
+                .allocation_strategy(AllocationStrategy::Static)
+                .create()
+                .map_err(|_| TransportError::PublisherCreateFailed)?;
+            raw_pub
+                .update_connections()
+                .map_err(|_| TransportError::ConnectionUpdateFailed)?;
+            sub.update_connections()?;
+
+            let meta = [0x4Du8, 0x45, 0x54, 0x41, 0x05];
+            let payload = [0xDEu8, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE];
+            let mut sample = raw_pub
+                .loan_slice(42)
+                .map_err(|_| TransportError::LoanFailed)?;
+            let dst = sample.payload_mut();
+            dst.fill(0xCC);
+            if let Some(m) = dst.get_mut(..5) {
+                m.copy_from_slice(&meta);
+            }
+            if let Some(p) = dst.get_mut(32..38) {
+                p.copy_from_slice(&payload);
+            }
+            if let Some(t) = dst.get_mut(38..42) {
+                t.fill(0xEE);
+            }
+            *sample.user_header_mut() = UProtocolShmHeader::new(5, 32, 6, 16);
+            let delivered = sample.send().map_err(|_| TransportError::SendFailed)?;
+            assert_eq!(delivered, 1);
+
+            let rx = sub.receive()?.ok_or(TransportError::ReceiveFailed)?;
+            assert_eq!(rx.header(), &UProtocolShmHeader::new(5, 32, 6, 16));
+            assert_eq!(rx.metadata(), &meta);
+            assert_eq!(rx.payload(), &payload);
+            assert_eq!(rx.frame_bytes().len(), 38);
 
             Ok(())
         })();
@@ -1501,20 +1836,20 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let root = format!("/tmp/up-iox2-credit-{}-{}", std::process::id(), nanos);
-        let cfg = ShmServiceConfig::new("uprotocol/v1/unit/credit", 32, 96)
+        let cfg = ShmServiceConfig::new("uprotocol/v0/unit/credit", 32, 96)
             .with_root_path(&root)
             .with_max_loaned_samples(2);
 
         let result = (|| -> Result<(), TransportError> {
             let mut pub_port = Iceoryx2ShmPublisher::open_or_create(&cfg)?;
-            let loan1 = pub_port.loan_frame(1, 16, 16)?;
-            let loan2 = pub_port.loan_frame(1, 16, 16)?;
+            let loan1 = pub_port.loan_frame(16, 16)?;
+            let loan2 = pub_port.loan_frame(16, 16)?;
             assert_eq!(
-                pub_port.loan_frame(1, 16, 16).err(),
+                pub_port.loan_frame(16, 16).err(),
                 Some(TransportError::LoanFailed)
             );
             drop(loan1);
-            let loan3 = pub_port.loan_frame(1, 16, 16)?;
+            let loan3 = pub_port.loan_frame(16, 16)?;
             drop(loan2);
             drop(loan3);
             Ok(())
@@ -1559,15 +1894,12 @@ mod tests {
 
     fn make_nonzero_header() -> UProtocolShmHeader {
         UProtocolShmHeader {
-            magic: crate::header::UP_SHM_MAGIC,
-            version: crate::header::UP_SHM_VERSION,
-            flags: 0xFF,
-            encoding_id: 0xCAFE,
-            metadata_len: 0x1122_3344,
-            payload_len: 0x5566_7788,
-            frame_seq: 0x0102_0304_0506_0708,
-            frame_crc64: 0xA1A2_A3A4_A5A6_A7A8,
-            reserved: 0xDEAD_BEEF_CAFE_BABE,
+            version: 0x55,
+            reserved: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77],
+            metadata_len: 0x0102_0304_0506_0708,
+            payload_offset: 0x1112_1314_1516_1718,
+            payload_len: 0x2122_2324_2526_2728,
+            alignment: 0xA1A2_A3A4_A5A6_A7A8,
         }
     }
 
@@ -1641,7 +1973,7 @@ mod tests {
     fn unsent_loan_drop_volatile_scrubs_recycled_slot_and_header_in_live_shm(
     ) -> Result<(), TransportError> {
         let root = temp_root("unsent-scrub");
-        let cfg = ShmServiceConfig::new("uprotocol/v1/unit/unsent_scrub", 32, 96)
+        let cfg = ShmServiceConfig::new("uprotocol/v0/unit/unsent_scrub", 32, 96)
             .with_root_path(&root)
             .with_max_publishers(1)
             .with_max_subscribers(1)
@@ -1688,7 +2020,7 @@ mod tests {
             let payload_offset: usize;
 
             {
-                let mut unsent = pub_port.loan_frame(0x0042, 32, 96)?;
+                let mut unsent = pub_port.loan_frame(32, 96)?;
                 unsent.metadata_mut().copy_from_slice(&canary_meta);
                 unsent.payload_mut().copy_from_slice(&canary_payload);
                 {
@@ -1761,15 +2093,29 @@ mod tests {
                 }
             }
 
-            // Observation C: A sent frame MUST NOT be mutated or scrubbed, even if another unsent
+            // Observation C: Pre-send validation error BEFORE `self.sample.take()` MUST still
+            // invoke `LoanedFrame::drop`'s volatile whole-slot scrub.
+            {
+                let mut failing = pub_port.loan_frame(32, 96)?;
+                failing.metadata_mut().copy_from_slice(&canary_meta);
+                failing.payload_mut().copy_from_slice(&canary_payload);
+                failing.metadata_len = 0; // force pre-send validation error before take()
+                assert_eq!(failing.send(), Err(TransportError::EmptyMetadata));
+            }
+            assert!(sub.receive()?.is_none());
+            let shm_after_send_err =
+                std::fs::read(&shm_path).map_err(|_| TransportError::ReceiveFailed)?;
+            assert!(find_subslice(&shm_after_send_err, &full_canary).is_none());
+
+            // Observation D: A sent frame MUST NOT be mutated or scrubbed, even if another unsent
             // loan is acquired and dropped while the subscriber holds `ReceivedSample`.
             let sent_meta = [0x3Cu8; 32];
             let sent_payload = [0x7Eu8; 96];
-            let receipt = pub_port.publish(0x0043, &sent_meta, &sent_payload)?;
+            let receipt = pub_port.publish(&sent_meta, &sent_payload)?;
             assert_eq!(receipt.delivered_subscribers, 1);
             let rx = sub.receive()?.ok_or(TransportError::ReceiveFailed)?;
             {
-                let mut another_unsent = pub_port.loan_frame(0x0044, 32, 96)?;
+                let mut another_unsent = pub_port.loan_frame(32, 96)?;
                 another_unsent.metadata_mut().fill(0xEE);
                 another_unsent.payload_mut().fill(0xDD);
             }

@@ -2,8 +2,10 @@
 //! Real multi-process shared-memory integration tests over `iceoryx2 = "=0.11.0"`.
 //!
 //! Every test spawns separate OS child processes (`up-iox2-bench`) communicating over a fresh
-//! temporary iceoryx2 POSIX shared-memory namespace, verifying distinct OS PIDs, exact byte
-//! equality, 2-subscriber fan-out, and fail-closed rejection of corrupted headers and payloads.
+//! temporary iceoryx2 POSIX shared-memory namespace, verifying distinct OS PIDs, exact `v0`
+//! layout and byte equality (both default `alignment = 1` with odd metadata and `alignment = 16`
+//! with zeroed gap), 2-subscriber `M16` fan-out, and fail-closed typed refusals for malformed
+//! `v0` headers (including retired `UPS1` byte 0 = `0x55`).
 
 #![deny(unsafe_code)]
 
@@ -62,8 +64,10 @@ fn two_process_byte_identical_delivery() -> Result<(), String> {
     let dir = TempShmDir::new("2proc");
     let ready = dir.sync_file("sub.ready");
     let done = dir.sync_file("sub.done");
-    let service = "uprotocol/v1/shm/two_process_delivery";
+    let service = "uprotocol/v0/shm/two_process_delivery";
 
+    // Default serialized route (`alignment = 1`) with odd 51-byte metadata (`REC-02` Defect #2)
+    // and 77-byte payload (128 bytes total, zero gap).
     let sub = Command::new(BIN)
         .args([
             "sub",
@@ -92,12 +96,10 @@ fn two_process_byte_identical_delivery() -> Result<(), String> {
             service,
             "--count",
             "1",
-            "--encoding",
-            "42",
             "--meta-len",
-            "32",
+            "51",
             "--payload-len",
-            "96",
+            "77",
             "--seed",
             "19",
             "--wait-ready",
@@ -157,14 +159,12 @@ fn two_process_byte_identical_delivery() -> Result<(), String> {
 
     assert_eq!(get_field(&pub_kv, "delivered")?, "1");
     assert_eq!(get_field(&pub_kv, "seq")?, "0");
-    assert_eq!(get_field(&sub_kv, "seq")?, "0");
-    assert_eq!(get_field(&sub_kv, "encoding")?, "42");
-    assert_eq!(get_field(&sub_kv, "meta_len")?, "32");
-    assert_eq!(get_field(&sub_kv, "payload_len")?, "96");
-    assert_eq!(get_field(&sub_kv, "version")?, "1");
-    assert_eq!(get_field(&sub_kv, "flags")?, "1");
-    assert_eq!(get_field(&sub_kv, "reserved")?, "0");
-    assert_eq!(get_field(&pub_kv, "crc64")?, get_field(&sub_kv, "crc64")?);
+    assert_eq!(get_field(&sub_kv, "version")?, "0");
+    assert_eq!(get_field(&sub_kv, "reserved_zero")?, "true");
+    assert_eq!(get_field(&sub_kv, "meta_len")?, "51");
+    assert_eq!(get_field(&sub_kv, "payload_offset")?, "51");
+    assert_eq!(get_field(&sub_kv, "payload_len")?, "77");
+    assert_eq!(get_field(&sub_kv, "alignment")?, "1");
 
     let pub_hex = get_field(&pub_kv, "hex")?;
     let sub_frame_hex = get_field(&sub_kv, "frame_hex")?;
@@ -176,9 +176,127 @@ fn two_process_byte_identical_delivery() -> Result<(), String> {
 
     let meta_hex = get_field(&sub_kv, "meta_hex")?;
     let payload_hex = get_field(&sub_kv, "payload_hex")?;
-    assert_eq!(meta_hex.len(), 64);
-    assert_eq!(payload_hex.len(), 192);
+    assert_eq!(meta_hex.len(), 102);
+    assert_eq!(payload_hex.len(), 154);
     assert_eq!(format!("{meta_hex}{payload_hex}"), sub_frame_hex);
+
+    Ok(())
+}
+
+#[test]
+fn two_process_aligned_gap_delivery() -> Result<(), String> {
+    let dir = TempShmDir::new("2proc-gap");
+    let ready = dir.sync_file("sub.ready");
+    let done = dir.sync_file("sub.done");
+    let service = "uprotocol/v0/shm/two_process_aligned_gap";
+
+    let sub = Command::new(BIN)
+        .args([
+            "sub",
+            "--root",
+            &dir.shm,
+            "--service",
+            service,
+            "--alignment",
+            "16",
+            "--expect-valid",
+            "1",
+            "--ready-file",
+            &ready,
+            "--done-file",
+            &done,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn sub: {e}"))?;
+
+    let pub_proc = Command::new(BIN)
+        .args([
+            "pub",
+            "--root",
+            &dir.shm,
+            "--service",
+            service,
+            "--alignment",
+            "16",
+            "--count",
+            "1",
+            "--meta-len",
+            "5",
+            "--payload-len",
+            "6",
+            "--seed",
+            "41",
+            "--wait-ready",
+            &ready,
+            "--wait-done",
+            &done,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn pub: {e}"))?;
+
+    let sub_out = sub
+        .wait_with_output()
+        .map_err(|e| format!("wait sub: {e}"))?;
+    let pub_out = pub_proc
+        .wait_with_output()
+        .map_err(|e| format!("wait pub: {e}"))?;
+
+    assert!(
+        sub_out.status.success(),
+        "aligned-gap sub failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&sub_out.stdout),
+        String::from_utf8_lossy(&sub_out.stderr),
+    );
+    assert!(
+        pub_out.status.success(),
+        "aligned-gap pub failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&pub_out.stdout),
+        String::from_utf8_lossy(&pub_out.stderr),
+    );
+
+    let pub_stdout = String::from_utf8_lossy(&pub_out.stdout);
+    let sub_stdout = String::from_utf8_lossy(&sub_out.stdout);
+    let pub_kv = parse_kv_line(
+        pub_stdout
+            .lines()
+            .find(|l| l.starts_with("PUB "))
+            .ok_or_else(|| format!("missing PUB line in {pub_stdout}"))?,
+    );
+    let sub_kv = parse_kv_line(
+        sub_stdout
+            .lines()
+            .find(|l| l.starts_with("SUB_OK "))
+            .ok_or_else(|| format!("missing SUB_OK line in {sub_stdout}"))?,
+    );
+
+    assert_ne!(get_field(&pub_kv, "pid")?, get_field(&sub_kv, "pid")?);
+    assert_eq!(get_field(&sub_kv, "version")?, "0");
+    assert_eq!(get_field(&sub_kv, "reserved_zero")?, "true");
+    assert_eq!(get_field(&sub_kv, "meta_len")?, "5");
+    assert_eq!(get_field(&sub_kv, "payload_offset")?, "16");
+    assert_eq!(get_field(&sub_kv, "payload_len")?, "6");
+    assert_eq!(get_field(&sub_kv, "alignment")?, "16");
+    assert_eq!(
+        get_field(&sub_kv, "meta_hex")?,
+        get_field(&pub_kv, "meta_hex")?
+    );
+    assert_eq!(
+        get_field(&sub_kv, "payload_hex")?,
+        get_field(&pub_kv, "payload_hex")?
+    );
+    // 5B meta + 11 zero gap bytes + 6B payload = 22 bytes = 44 hex chars.
+    let frame_hex = get_field(&sub_kv, "frame_hex")?;
+    assert_eq!(frame_hex, get_field(&pub_kv, "hex")?);
+    assert_eq!(frame_hex.len(), 44);
+    assert_eq!(
+        frame_hex.get(10..32),
+        Some("0000000000000000000000"),
+        "11-byte alignment gap must be written as zeroes"
+    );
 
     Ok(())
 }
@@ -190,7 +308,7 @@ fn two_subscriber_fanout_m16_foundation() -> Result<(), String> {
     let ready2 = dir.sync_file("sub2.ready");
     let done1 = dir.sync_file("sub1.done");
     let done2 = dir.sync_file("sub2.done");
-    let service = "uprotocol/v1/shm/m16_fanout";
+    let service = "uprotocol/v0/shm/m16_fanout";
 
     let sub1 = Command::new(BIN)
         .args([
@@ -239,8 +357,6 @@ fn two_subscriber_fanout_m16_foundation() -> Result<(), String> {
             service,
             "--count",
             "2",
-            "--encoding",
-            "7",
             "--meta-len",
             "32",
             "--payload-len",
@@ -331,16 +447,15 @@ fn two_subscriber_fanout_m16_foundation() -> Result<(), String> {
         let s2 = sub2_lines.get(idx).ok_or("missing sub2 line")?;
 
         assert_eq!(get_field(p, "delivered")?, "2");
-        let expected_seq = idx.to_string();
-        assert_eq!(get_field(p, "seq")?, expected_seq);
-        assert_eq!(get_field(s1, "seq")?, expected_seq);
-        assert_eq!(get_field(s2, "seq")?, expected_seq);
+        assert_eq!(get_field(p, "seq")?, idx.to_string());
+        assert_eq!(get_field(s1, "version")?, "0");
+        assert_eq!(get_field(s2, "version")?, "0");
+        assert_eq!(get_field(s1, "reserved_zero")?, "true");
+        assert_eq!(get_field(s2, "reserved_zero")?, "true");
 
         let expected_hex = get_field(p, "hex")?;
         assert_eq!(get_field(s1, "frame_hex")?, expected_hex);
         assert_eq!(get_field(s2, "frame_hex")?, expected_hex);
-        assert_eq!(get_field(s1, "crc64")?, get_field(p, "crc64")?);
-        assert_eq!(get_field(s2, "crc64")?, get_field(p, "crc64")?);
     }
 
     Ok(())
@@ -351,7 +466,7 @@ fn corrupted_frame_and_bad_header_refusal() -> Result<(), String> {
     let dir = TempShmDir::new("corrupt");
     let ready = dir.sync_file("sub.ready");
     let done = dir.sync_file("sub.done");
-    let service = "uprotocol/v1/shm/corrupted_frame_refusal";
+    let service = "uprotocol/v0/shm/corrupted_frame_refusal";
 
     let sub = Command::new(BIN)
         .args([
@@ -360,8 +475,10 @@ fn corrupted_frame_and_bad_header_refusal() -> Result<(), String> {
             &dir.shm,
             "--service",
             service,
+            "--alignment",
+            "16",
             "--expect-errors",
-            "7",
+            "8",
             "--expect-valid",
             "1",
             "--ready-file",
@@ -381,6 +498,8 @@ fn corrupted_frame_and_bad_header_refusal() -> Result<(), String> {
             &dir.shm,
             "--service",
             service,
+            "--alignment",
+            "16",
             "--wait-ready",
             &ready,
             "--wait-done",
@@ -432,15 +551,16 @@ fn corrupted_frame_and_bad_header_refusal() -> Result<(), String> {
     assert_eq!(
         err_kinds,
         vec![
-            "InvalidMagic",
             "UnsupportedVersion",
-            "InvalidFlags",
             "NonZeroReserved",
-            "PayloadExceedsMax",
-            "LengthMismatch",
-            "ChecksumMismatch",
+            "InvalidAlignment",
+            "InvalidAlignment",
+            "PayloadOverlapsMetadata",
+            "EmptyMetadata",
+            "ExtentExceedsSlice",
+            "MisalignedPayload",
         ],
-        "subscriber must cleanly refuse every corrupted header and payload case in exact order"
+        "subscriber must cleanly refuse every malformed v0 header case in exact order"
     );
 
     let ok_line = sub_stdout
@@ -450,9 +570,14 @@ fn corrupted_frame_and_bad_header_refusal() -> Result<(), String> {
         .ok_or_else(|| format!("missing trailing valid sentinel SUB_OK in {sub_stdout}"))?;
 
     assert_ne!(get_field(&pub_first, "pid")?, get_field(&ok_line, "pid")?);
-    assert_eq!(get_field(&ok_line, "seq")?, "7");
-    assert_eq!(get_field(&ok_line, "meta_len")?, "32");
-    assert_eq!(get_field(&ok_line, "payload_len")?, "96");
+    assert_eq!(get_field(&ok_line, "version")?, "0");
+    assert_eq!(get_field(&ok_line, "reserved_zero")?, "true");
+    assert_eq!(get_field(&ok_line, "meta_len")?, "5");
+    assert_eq!(get_field(&ok_line, "payload_offset")?, "16");
+    assert_eq!(get_field(&ok_line, "payload_len")?, "6");
+    assert_eq!(get_field(&ok_line, "alignment")?, "16");
+    assert_eq!(get_field(&ok_line, "meta_hex")?, "4d45544105");
+    assert_eq!(get_field(&ok_line, "payload_hex")?, "deadbeefcafe");
     println!(
         "VERIFIED_CORRUPT faulty_pub_pid={} sub_pid={} refused_cases={}",
         get_field(&pub_first, "pid")?,

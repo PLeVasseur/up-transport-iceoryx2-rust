@@ -92,7 +92,7 @@ fn make_nonzero_canary(seed: u8) -> ([u8; 32], [u8; 96], [u8; 128]) {
 #[test]
 fn one_slot_pool_unsent_loan_drop_wipes_live_shm_and_preserves_sent_sample() -> Result<(), String> {
     let tmp = TempShmRoot::new("public-api");
-    let cfg = ShmServiceConfig::new("uprotocol/v1/shm/unsent_scrub_1slot", 32, 96)
+    let cfg = ShmServiceConfig::new("uprotocol/v0/shm/unsent_scrub_1slot", 32, 96)
         .with_root_path(&tmp.root)
         .with_max_publishers(1)
         .with_max_subscribers(1)
@@ -112,9 +112,10 @@ fn one_slot_pool_unsent_loan_drop_wipes_live_shm_and_preserves_sent_sample() -> 
     // Calibration send via public API to obtain the publisher's exact 128-bit `origin_publisher_id`
     // and map it to `/dev/shm/*_<pub_id>.data`, then drop the sample so the pool is idle.
     let cal_receipt = pub_port
-        .publish(0x0001, b"calM", b"calP")
+        .publish(b"calM", b"calP")
         .map_err(|e| format!("calibration publish: {e}"))?;
     assert_eq!(cal_receipt.delivered_subscribers, 1);
+    assert_eq!(cal_receipt.header, UProtocolShmHeader::new(4, 4, 4, 1));
     let pub_id = {
         let cal_rx = sub
             .receive()
@@ -131,7 +132,7 @@ fn one_slot_pool_unsent_loan_drop_wipes_live_shm_and_preserves_sent_sample() -> 
     let canary_offset: usize;
     {
         let mut unsent = pub_port
-            .loan_frame(0x0042, 32, 96)
+            .loan_frame(32, 96)
             .map_err(|e| format!("unsent loan_frame: {e}"))?;
         unsent.metadata_mut().copy_from_slice(&canary_meta);
         unsent.payload_mut().copy_from_slice(&canary_payload);
@@ -165,12 +166,12 @@ fn one_slot_pool_unsent_loan_drop_wipes_live_shm_and_preserves_sent_sample() -> 
     );
 
     // Immediately loan the recycled 1-slot frame via public API, confirm all loaned bytes are
-    // zeroed, then populate and send a real frame to prove normal delivery works and sent samples
-    // are NEVER scrubbed or mutated while borrowed by a subscriber.
+    // zeroed, then populate and send a real `v0` frame to prove normal delivery works and sent
+    // samples (both 40-byte `v0` header and payload) are NEVER scrubbed or mutated while borrowed.
     let (sent_meta, sent_payload, sent_full) = make_nonzero_canary(pid_seed ^ 0x3C);
     let receipt = {
         let mut recycled = pub_port
-            .loan_frame(0x0043, 32, 96)
+            .loan_frame(32, 96)
             .map_err(|e| format!("recycled loan_frame: {e}"))?;
         assert_eq!(recycled.metadata_mut(), &[0u8; 32]);
         assert_eq!(recycled.payload_mut(), &[0u8; 96]);
@@ -179,6 +180,7 @@ fn one_slot_pool_unsent_loan_drop_wipes_live_shm_and_preserves_sent_sample() -> 
         recycled.send().map_err(|e| format!("recycled send: {e}"))?
     };
     assert_eq!(receipt.delivered_subscribers, 1);
+    assert_eq!(receipt.header, UProtocolShmHeader::new(32, 32, 96, 1));
     let received = sub
         .receive()
         .map_err(|e| format!("real receive: {e}"))?
@@ -187,7 +189,12 @@ fn one_slot_pool_unsent_loan_drop_wipes_live_shm_and_preserves_sent_sample() -> 
     assert_eq!(received.metadata(), &sent_meta);
     assert_eq!(received.payload(), &sent_payload);
 
+    let sent_hdr_bytes = receipt.header.to_native_bytes();
     let shm_sent = fs::read(&shm_path).map_err(|e| format!("read shm while borrowed: {e}"))?;
+    assert!(
+        find_subslice(&shm_sent, &sent_hdr_bytes).is_some(),
+        "sent 40-byte v0 header must remain intact in live SHM while borrowed by subscriber"
+    );
     assert!(
         find_subslice(&shm_sent, &sent_full).is_some(),
         "sent sample bytes must remain intact in live SHM while borrowed by subscriber"
@@ -196,11 +203,12 @@ fn one_slot_pool_unsent_loan_drop_wipes_live_shm_and_preserves_sent_sample() -> 
     // Dropping a new unsent loan while `received` is still borrowed must not touch `received`.
     {
         let mut unsent_while_borrowed = pub_port
-            .loan_frame(0x0044, 32, 96)
+            .loan_frame(32, 96)
             .map_err(|e| format!("loan_frame while borrowed: {e}"))?;
         unsent_while_borrowed.metadata_mut().fill(0xFE);
         unsent_while_borrowed.payload_mut().fill(0xED);
     }
+    assert_eq!(received.header(), &receipt.header);
     assert_eq!(received.metadata(), &sent_meta);
     assert_eq!(received.payload(), &sent_payload);
 
@@ -224,9 +232,9 @@ fn raw_iceoryx2_without_scrub_retains_canary_and_recycles_same_slot() -> Result<
         .create::<ipc::Service>()
         .map_err(|e| format!("node create: {e:?}"))?;
 
-    let svc_name = ServiceName::new("uprotocol/v1/shm/raw_iox2_scrub_control")
+    let svc_name = ServiceName::new("uprotocol/v0/shm/raw_iox2_scrub_control")
         .map_err(|e| format!("service name: {e:?}"))?;
-    let align = Alignment::new(8).ok_or_else(|| "alignment 8 failed".to_string())?;
+    let align = Alignment::new(1).ok_or_else(|| "alignment 1 failed".to_string())?;
     let service = node
         .service_builder(&svc_name)
         .publish_subscribe::<[u8]>()

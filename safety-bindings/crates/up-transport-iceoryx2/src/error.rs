@@ -6,105 +6,126 @@
 use core::fmt;
 
 /// Validation failures detected on a received shared-memory frame before exposing bytes.
+///
+/// Variants correspond directly to the ordered validation stages of
+/// `UPProtocol.Spec.Transport.Iceoryx2` (`v0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameError {
-    /// Header magic bytes do not match [`crate::UP_SHM_MAGIC`].
-    InvalidMagic {
-        /// Observed magic bytes from the received header.
-        actual: [u8; 4],
-    },
-    /// Header layout version does not match [`crate::UP_SHM_VERSION`].
+    /// Check 0: header storage length is not 40 bytes, or `header_base` is null, unaligned
+    /// (not 8-byte aligned), or overflows the addressable range.
+    InvalidHeaderStorage,
+    /// Check 1: header version byte (byte 0) does not equal [`crate::UP_SHM_VERSION`] (`0`).
     UnsupportedVersion {
-        /// Observed version byte.
+        /// Observed version byte at offset 0 of the header.
         actual: u8,
     },
-    /// Unknown flag bits were set in the header flags field.
-    InvalidFlags {
-        /// Observed flags byte.
-        actual: u8,
-    },
-    /// Reserved bytes in the header were non-zero.
+    /// Check 2: one or more reserved bytes (bytes `1..8`) were non-zero.
     NonZeroReserved {
-        /// Observed reserved field value.
-        actual: u64,
+        /// Observed 7-byte reserved field at offsets `1..8`.
+        actual: [u8; 7],
     },
-    /// Middleware element count does not fit into `usize`.
+    /// Check 3: route limits are incoherent or a header field (`metadata_len`, `payload_offset`,
+    /// `payload_len`, `payload_offset + payload_len`, or `alignment`) exceeds target width,
+    /// single-object (`isize::MAX`), or implementation alignment ceilings.
+    WidthExceeded,
+    /// Check 4: declared `alignment` is zero, not a power of two, or smaller than the route's
+    /// required minimum payload alignment.
+    InvalidAlignment {
+        /// Declared alignment field in the received header.
+        actual: u64,
+        /// Minimum power-of-two alignment required by the receiving route.
+        min_alignment: usize,
+    },
+    /// Check 5: declared `payload_offset` is less than `metadata_len` (payload overlaps metadata).
+    PayloadOverlapsMetadata {
+        /// Header metadata length in bytes.
+        metadata_len: usize,
+        /// Header payload start offset in bytes.
+        payload_offset: usize,
+    },
+    /// Check 6: middleware element count does not fit into `usize`.
     SliceLengthUnrepresentable {
-        /// Raw element count reported by the transport header.
+        /// Raw element count reported by the iceoryx2 payload header.
         raw_elements: u64,
     },
-    /// Middleware slice length exceeds the receiving route's maximum frame size.
-    SliceExceedsRouteMax {
-        /// Reported slice length in bytes.
-        slice_len: usize,
-        /// Route maximum frame length in bytes.
-        max_frame_bytes: usize,
-    },
-    /// Header metadata length exceeds the receiving route's metadata limit.
+    /// Check 6: header declared `metadata_len == 0` on a route requiring non-empty metadata.
+    EmptyMetadata,
+    /// Check 6: header metadata length exceeds the receiving route's metadata limit.
     MetadataExceedsMax {
         /// Header metadata length in bytes.
         metadata_len: usize,
         /// Route maximum metadata length in bytes.
         max_metadata_len: usize,
     },
-    /// Header payload length exceeds the receiving route's payload limit.
+    /// Check 6: header payload length exceeds the receiving route's payload limit.
     PayloadExceedsMax {
         /// Header payload length in bytes.
         payload_len: usize,
         /// Route maximum payload length in bytes.
         max_payload_len: usize,
     },
-    /// Adding `metadata_len` and `payload_len` overflowed `usize`.
-    LengthOverflow,
-    /// `metadata_len + payload_len` does not equal the received byte slice length.
-    LengthMismatch {
-        /// Sum of header metadata and payload lengths.
-        declared_total: usize,
+    /// Check 6: middleware slice length exceeds the receiving route's maximum frame size.
+    SliceExceedsRouteMax {
+        /// Reported slice length in bytes.
+        slice_len: usize,
+        /// Route maximum frame length in bytes.
+        max_frame_bytes: usize,
+    },
+    /// Check 6: `payload_offset + payload_len` exceeds the actual received sample payload length.
+    ExtentExceedsSlice {
+        /// Checked `payload_offset + payload_len` byte end offset.
+        payload_end: usize,
         /// Actual byte slice length reported by the transport.
         slice_len: usize,
     },
-    /// CRC-64/XZ over the header and byte region does not match `frame_crc64`.
-    ChecksumMismatch {
-        /// Checksum recorded in the received header.
-        expected: u64,
-        /// Checksum computed over the received header and bytes.
-        actual: u64,
-    },
-    /// `FLAG_CRC64_XZ` was clear, yet `frame_crc64` was non-zero.
-    UnexpectedChecksum {
-        /// Non-zero checksum value observed when checksum flag was unset.
-        actual: u64,
+    /// Check 6: `region_base + payload_offset + payload_len` overflowed the target address space.
+    AddressOverflow,
+    /// Check 7: `region_base` is null, `region_base + payload_offset` is null, or
+    /// `(region_base + payload_offset) % alignment != 0`.
+    MisalignedPayload {
+        /// Mapped start address of byte 0 of the sample byte region (`0` when unmapped).
+        region_base: usize,
+        /// Header payload offset in bytes.
+        payload_offset: usize,
+        /// Validated power-of-two alignment in bytes.
+        alignment: usize,
     },
 }
 
 impl fmt::Display for FrameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidMagic { actual } => {
-                write!(f, "invalid SHM header magic: {actual:02x?}")
+            Self::InvalidHeaderStorage => {
+                write!(f, "invalid SHM header storage length or alignment")
             }
             Self::UnsupportedVersion { actual } => {
-                write!(f, "unsupported SHM header version: {actual}")
-            }
-            Self::InvalidFlags { actual } => {
-                write!(f, "invalid SHM header flags: 0x{actual:02x}")
+                write!(f, "unsupported SHM header version: 0x{actual:02x}")
             }
             Self::NonZeroReserved { actual } => {
-                write!(f, "non-zero SHM header reserved field: 0x{actual:016x}")
+                write!(f, "non-zero SHM header reserved bytes: {actual:02x?}")
             }
-            Self::SliceLengthUnrepresentable { raw_elements } => {
-                write!(
-                    f,
-                    "SHM slice element count unrepresentable as usize: {raw_elements}"
-                )
+            Self::WidthExceeded => {
+                write!(f, "SHM header field or route limit exceeds target width")
             }
-            Self::SliceExceedsRouteMax {
-                slice_len,
-                max_frame_bytes,
+            Self::InvalidAlignment {
+                actual,
+                min_alignment,
             } => write!(
                 f,
-                "SHM slice length {slice_len} exceeds route maximum {max_frame_bytes}"
+                "invalid SHM payload alignment {actual} (route minimum {min_alignment})"
             ),
+            Self::PayloadOverlapsMetadata {
+                metadata_len,
+                payload_offset,
+            } => write!(
+                f,
+                "SHM payload offset {payload_offset} overlaps metadata length {metadata_len}"
+            ),
+            Self::SliceLengthUnrepresentable { raw_elements } => write!(
+                f,
+                "SHM slice element count unrepresentable as usize: {raw_elements}"
+            ),
+            Self::EmptyMetadata => write!(f, "SHM header metadata_len must be greater than zero"),
             Self::MetadataExceedsMax {
                 metadata_len,
                 max_metadata_len,
@@ -119,21 +140,28 @@ impl fmt::Display for FrameError {
                 f,
                 "SHM payload length {payload_len} exceeds route maximum {max_payload_len}"
             ),
-            Self::LengthOverflow => write!(f, "SHM metadata_len + payload_len overflow"),
-            Self::LengthMismatch {
-                declared_total,
+            Self::SliceExceedsRouteMax {
+                slice_len,
+                max_frame_bytes,
+            } => write!(
+                f,
+                "SHM slice length {slice_len} exceeds route maximum {max_frame_bytes}"
+            ),
+            Self::ExtentExceedsSlice {
+                payload_end,
                 slice_len,
             } => write!(
                 f,
-                "SHM header total length {declared_total} does not match slice length {slice_len}"
+                "SHM payload end {payload_end} exceeds received slice length {slice_len}"
             ),
-            Self::ChecksumMismatch { expected, actual } => write!(
+            Self::AddressOverflow => write!(f, "SHM mapped frame end address overflow"),
+            Self::MisalignedPayload {
+                region_base,
+                payload_offset,
+                alignment,
+            } => write!(
                 f,
-                "SHM frame CRC-64/XZ mismatch: header=0x{expected:016x}, computed=0x{actual:016x}"
-            ),
-            Self::UnexpectedChecksum { actual } => write!(
-                f,
-                "SHM header carried non-zero frame_crc64 0x{actual:016x} without CRC flag"
+                "SHM payload address (base=0x{region_base:x}, offset={payload_offset}) not aligned to {alignment}"
             ),
         }
     }
@@ -160,6 +188,8 @@ pub enum TransportError {
     SubscriberCreateFailed,
     /// Explicit connection update failed.
     ConnectionUpdateFailed,
+    /// Transmit metadata length was zero (`v0` requires non-empty metadata).
+    EmptyMetadata,
     /// Transmit metadata length exceeded the route limit.
     MetadataExceedsMax {
         /// Requested metadata length in bytes.
@@ -174,9 +204,9 @@ pub enum TransportError {
         /// Route maximum payload length in bytes.
         max_payload_len: usize,
     },
-    /// Adding transmit metadata and payload lengths overflowed.
+    /// Computing aligned offset or transmit byte-region length overflowed.
     LengthOverflow,
-    /// Frame sequence counter reached `u64::MAX` and cannot wrap.
+    /// Sender-local monotonic frame sequence counter reached `u64::MAX` and cannot wrap.
     SequenceExhausted,
     /// Loaning a shared-memory slice from the publisher failed.
     LoanFailed,
@@ -184,7 +214,7 @@ pub enum TransportError {
     SendFailed,
     /// Receiving a sample from iceoryx2 failed.
     ReceiveFailed,
-    /// A received sample failed header or integrity validation.
+    /// A frame failed `v0` header or layout validation.
     InvalidFrame(FrameError),
 }
 
@@ -210,6 +240,9 @@ impl fmt::Display for TransportError {
             Self::PublisherCreateFailed => write!(f, "failed to create iceoryx2 publisher port"),
             Self::SubscriberCreateFailed => write!(f, "failed to create iceoryx2 subscriber port"),
             Self::ConnectionUpdateFailed => write!(f, "failed to update iceoryx2 port connections"),
+            Self::EmptyMetadata => {
+                write!(f, "transmit metadata length must be greater than zero")
+            }
             Self::MetadataExceedsMax {
                 metadata_len,
                 max_metadata_len,
@@ -225,11 +258,11 @@ impl fmt::Display for TransportError {
                 "transmit payload length {payload_len} exceeds max {max_payload_len}"
             ),
             Self::LengthOverflow => write!(f, "transmit frame length overflow"),
-            Self::SequenceExhausted => write!(f, "frame sequence counter exhausted"),
+            Self::SequenceExhausted => write!(f, "sender-local frame sequence counter exhausted"),
             Self::LoanFailed => write!(f, "failed to loan iceoryx2 shared-memory slice"),
             Self::SendFailed => write!(f, "failed to send loaned iceoryx2 sample"),
             Self::ReceiveFailed => write!(f, "failed to receive sample from iceoryx2 subscriber"),
-            Self::InvalidFrame(err) => write!(f, "invalid received SHM frame: {err}"),
+            Self::InvalidFrame(err) => write!(f, "invalid SHM frame: {err}"),
         }
     }
 }

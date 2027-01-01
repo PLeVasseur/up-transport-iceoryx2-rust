@@ -2,9 +2,10 @@
 //! Real multi-process shared-memory CLI helper (`up-iox2-bench`) for `up-transport-iceoryx2`.
 //!
 //! Subcommands:
-//! - `pub`: publishes deterministic serialized frames over `Iceoryx2ShmPublisher`.
+//! - `pub`: publishes deterministic serialized `v0` frames over `Iceoryx2ShmPublisher`.
 //! - `sub`: attaches an `Iceoryx2ShmSubscriber`, signals readiness, receives and prints frames.
-//! - `faulty-pub`: independent raw `iceoryx2 = "=0.11.0"` peer injecting corrupted headers/payloads.
+//! - `faulty-pub`: independent raw `iceoryx2 = "=0.11.0"` peer injecting malformed `v0` headers
+//!   (including retired `UPS1` byte 0 = `0x55`) and verifying typed fail-closed refusals.
 //! - `bench`: spawns real separate publisher and subscriber OS processes for a live SHM smoke run.
 
 #![deny(unsafe_code)]
@@ -25,53 +26,54 @@ use iceoryx2::prelude::{
     SignalHandlingMode, ZeroCopySend, ipc,
 };
 use up_transport_iceoryx2::{
-    FLAG_CRC64_XZ, FrameError, Iceoryx2ShmPublisher, Iceoryx2ShmSubscriber, ShmServiceConfig,
-    TransportError, UP_SHM_MAGIC, UP_SHM_VERSION, UProtocolShmHeader, compute_frame_crc64,
+    FrameError, Iceoryx2ShmPublisher, Iceoryx2ShmSubscriber, ShmServiceConfig, TransportError,
+    UProtocolShmHeader,
 };
 
 const DEFAULT_META_LEN: usize = 32;
 const DEFAULT_PAYLOAD_LEN: usize = 96;
 const DEFAULT_MAX_META: usize = 64;
 const DEFAULT_MAX_PAYLOAD: usize = 256;
+const DEFAULT_ALIGNMENT: usize = 1;
 const DEFAULT_TIMEOUT_MS: u64 = 3000;
 
-/// Independent wire-compatible 40-byte header used ONLY by `faulty-pub` to simulate a separate
-/// peer process writing corrupted headers or corrupted payload bytes over raw `iceoryx2` IPC.
+/// Independent wire-compatible 40-byte `v0` header used ONLY by `faulty-pub` to simulate a
+/// separate peer process writing malformed headers over raw `iceoryx2` IPC.
 // SAFETY: `#[derive(ZeroCopySend)]` emits `unsafe impl ZeroCopySend` for this `#[repr(C)]`
-// POD struct matching `UProtocolShmHeader`'s exact 40-byte, 8-aligned layout and type name.
+// POD struct matching `UProtocolShmHeader`'s exact 40-byte, 8-aligned `v0` layout and type name.
 #[allow(unsafe_code)]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ZeroCopySend)]
-#[type_name("uprotocol.shm.UProtocolShmHeader.v1")]
+#[type_name("uprotocol.shm.UProtocolShmHeader.v0")]
 struct FaultyPeerHeader {
-    magic: [u8; 4],
     version: u8,
-    flags: u8,
-    encoding_id: u16,
-    metadata_len: u32,
-    payload_len: u32,
-    frame_seq: u64,
-    frame_crc64: u64,
-    reserved: u64,
+    reserved: [u8; 7],
+    metadata_len: u64,
+    payload_offset: u64,
+    payload_len: u64,
+    alignment: u64,
 }
 
 const _: () = assert!(
     core::mem::size_of::<FaultyPeerHeader>() == core::mem::size_of::<UProtocolShmHeader>()
         && core::mem::align_of::<FaultyPeerHeader>() == core::mem::align_of::<UProtocolShmHeader>()
 );
+const _: () = assert!(core::mem::offset_of!(FaultyPeerHeader, version) == 0);
+const _: () = assert!(core::mem::offset_of!(FaultyPeerHeader, reserved) == 1);
+const _: () = assert!(core::mem::offset_of!(FaultyPeerHeader, metadata_len) == 8);
+const _: () = assert!(core::mem::offset_of!(FaultyPeerHeader, payload_offset) == 16);
+const _: () = assert!(core::mem::offset_of!(FaultyPeerHeader, payload_len) == 24);
+const _: () = assert!(core::mem::offset_of!(FaultyPeerHeader, alignment) == 32);
 
 impl From<UProtocolShmHeader> for FaultyPeerHeader {
     fn from(h: UProtocolShmHeader) -> Self {
         Self {
-            magic: h.magic,
             version: h.version,
-            flags: h.flags,
-            encoding_id: h.encoding_id,
-            metadata_len: h.metadata_len,
-            payload_len: h.payload_len,
-            frame_seq: h.frame_seq,
-            frame_crc64: h.frame_crc64,
             reserved: h.reserved,
+            metadata_len: h.metadata_len,
+            payload_offset: h.payload_offset,
+            payload_len: h.payload_len,
+            alignment: h.alignment,
         }
     }
 }
@@ -148,15 +150,6 @@ fn parse_u64(args: &[String], key: &str, default: u64) -> Result<u64, String> {
     }
 }
 
-fn parse_u16(args: &[String], key: &str, default: u16) -> Result<u16, String> {
-    match parse_flag_value(args, key)? {
-        Some(raw) => raw
-            .parse::<u16>()
-            .map_err(|_| format!("invalid u16 for {key}: {raw}")),
-        None => Ok(default),
-    }
-}
-
 fn parse_u8(args: &[String], key: &str, default: u8) -> Result<u8, String> {
     match parse_flag_value(args, key)? {
         Some(raw) => raw
@@ -221,18 +214,20 @@ fn wait_for_files(paths: &[&str], timeout_ms: u64) -> Result<(), String> {
 
 fn classify_frame_error(err: FrameError) -> &'static str {
     match err {
-        FrameError::InvalidMagic { .. } => "InvalidMagic",
+        FrameError::InvalidHeaderStorage => "InvalidHeaderStorage",
         FrameError::UnsupportedVersion { .. } => "UnsupportedVersion",
-        FrameError::InvalidFlags { .. } => "InvalidFlags",
         FrameError::NonZeroReserved { .. } => "NonZeroReserved",
+        FrameError::WidthExceeded => "WidthExceeded",
+        FrameError::InvalidAlignment { .. } => "InvalidAlignment",
+        FrameError::PayloadOverlapsMetadata { .. } => "PayloadOverlapsMetadata",
         FrameError::SliceLengthUnrepresentable { .. } => "SliceLengthUnrepresentable",
-        FrameError::SliceExceedsRouteMax { .. } => "SliceExceedsRouteMax",
+        FrameError::EmptyMetadata => "EmptyMetadata",
         FrameError::MetadataExceedsMax { .. } => "MetadataExceedsMax",
         FrameError::PayloadExceedsMax { .. } => "PayloadExceedsMax",
-        FrameError::LengthOverflow => "LengthOverflow",
-        FrameError::LengthMismatch { .. } => "LengthMismatch",
-        FrameError::ChecksumMismatch { .. } => "ChecksumMismatch",
-        FrameError::UnexpectedChecksum { .. } => "UnexpectedChecksum",
+        FrameError::SliceExceedsRouteMax { .. } => "SliceExceedsRouteMax",
+        FrameError::ExtentExceedsSlice { .. } => "ExtentExceedsSlice",
+        FrameError::AddressOverflow => "AddressOverflow",
+        FrameError::MisalignedPayload { .. } => "MisalignedPayload",
     }
 }
 
@@ -240,11 +235,11 @@ fn cmd_pub(args: &[String]) -> Result<(), String> {
     let root = parse_flag_value(args, "--root")?.ok_or("--root required")?;
     let service = parse_flag_value(args, "--service")?.ok_or("--service required")?;
     let count = parse_usize(args, "--count", 1)?;
-    let encoding_id = parse_u16(args, "--encoding", 0x0001)?;
     let meta_len = parse_usize(args, "--meta-len", DEFAULT_META_LEN)?;
     let payload_len = parse_usize(args, "--payload-len", DEFAULT_PAYLOAD_LEN)?;
     let max_meta = parse_usize(args, "--max-meta", DEFAULT_MAX_META)?;
     let max_payload = parse_usize(args, "--max-payload", DEFAULT_MAX_PAYLOAD)?;
+    let alignment = parse_usize(args, "--alignment", DEFAULT_ALIGNMENT)?;
     let buffer_size = parse_usize(args, "--buffer-size", 16)?;
     let seed = parse_u8(args, "--seed", 0x2A)?;
     let timeout_ms = parse_u64(args, "--timeout-ms", DEFAULT_TIMEOUT_MS)?;
@@ -257,6 +252,7 @@ fn cmd_pub(args: &[String]) -> Result<(), String> {
 
     let cfg = ShmServiceConfig::new(service, max_meta, max_payload)
         .with_root_path(root)
+        .with_payload_alignment(alignment)
         .with_subscriber_max_buffer_size(buffer_size);
     let mut publisher =
         Iceoryx2ShmPublisher::open_or_create(&cfg).map_err(|e| format!("publisher open: {e}"))?;
@@ -269,24 +265,29 @@ fn cmd_pub(args: &[String]) -> Result<(), String> {
         let seq = u64::try_from(idx).map_err(|_| "frame count exceeds u64")?;
         let (meta, payload) = make_frame_bytes(meta_len, payload_len, seed, seq);
         let receipt = publisher
-            .publish(encoding_id, &meta, &payload)
+            .publish(&meta, &payload)
             .map_err(|e| format!("publish seq={seq} failed: {e}"))?;
 
-        let mut combined = Vec::with_capacity(meta_len.saturating_add(payload_len));
+        let offset = usize::try_from(receipt.header.payload_offset)
+            .map_err(|_| "payload_offset exceeds usize")?;
+        let gap = offset.saturating_sub(meta.len());
+        let mut combined = Vec::with_capacity(offset.saturating_add(payload.len()));
         combined.extend_from_slice(&meta);
+        combined.resize(meta.len().saturating_add(gap), 0u8);
         combined.extend_from_slice(&payload);
 
         println!(
-            "PUB pid={pid} seq={} delivered={} encoding={} meta_len={} payload_len={} crc64={:016x} flags={} version={} reserved={} hex={}",
+            "PUB pid={pid} seq={} delivered={} version={} reserved_zero={} meta_len={} payload_offset={} payload_len={} alignment={} meta_hex={} payload_hex={} hex={}",
             receipt.frame_seq,
             receipt.delivered_subscribers,
-            receipt.header.encoding_id,
-            receipt.header.metadata_len,
-            receipt.header.payload_len,
-            receipt.header.frame_crc64,
-            receipt.header.flags,
             receipt.header.version,
-            receipt.header.reserved,
+            receipt.header.reserved == [0u8; 7],
+            receipt.header.metadata_len,
+            receipt.header.payload_offset,
+            receipt.header.payload_len,
+            receipt.header.alignment,
+            encode_hex(&meta),
+            encode_hex(&payload),
             encode_hex(&combined),
         );
     }
@@ -307,6 +308,7 @@ fn cmd_sub(args: &[String]) -> Result<(), String> {
     let expect_errors = parse_usize(args, "--expect-errors", 0)?;
     let max_meta = parse_usize(args, "--max-meta", DEFAULT_MAX_META)?;
     let max_payload = parse_usize(args, "--max-payload", DEFAULT_MAX_PAYLOAD)?;
+    let alignment = parse_usize(args, "--alignment", DEFAULT_ALIGNMENT)?;
     let buffer_size = parse_usize(args, "--buffer-size", 16)?;
     let timeout_ms = parse_u64(args, "--timeout-ms", DEFAULT_TIMEOUT_MS)?;
     let ready_file = parse_flag_value(args, "--ready-file")?;
@@ -314,6 +316,7 @@ fn cmd_sub(args: &[String]) -> Result<(), String> {
 
     let cfg = ShmServiceConfig::new(service, max_meta, max_payload)
         .with_root_path(root)
+        .with_payload_alignment(alignment)
         .with_subscriber_max_buffer_size(buffer_size);
     let subscriber =
         Iceoryx2ShmSubscriber::open_or_create(&cfg).map_err(|e| format!("subscriber open: {e}"))?;
@@ -343,16 +346,14 @@ fn cmd_sub(args: &[String]) -> Result<(), String> {
                 valid_seen = valid_seen.saturating_add(1);
                 let h = sample.header();
                 println!(
-                    "SUB_OK pid={pid} seq={} origin={:032x} encoding={} meta_len={} payload_len={} crc64={:016x} flags={} version={} reserved={} meta_hex={} payload_hex={} frame_hex={}",
-                    h.frame_seq,
+                    "SUB_OK pid={pid} origin={:032x} version={} reserved_zero={} meta_len={} payload_offset={} payload_len={} alignment={} meta_hex={} payload_hex={} frame_hex={}",
                     sample.origin_publisher_id(),
-                    h.encoding_id,
-                    h.metadata_len,
-                    h.payload_len,
-                    h.frame_crc64,
-                    h.flags,
                     h.version,
-                    h.reserved,
+                    h.reserved == [0u8; 7],
+                    h.metadata_len,
+                    h.payload_offset,
+                    h.payload_len,
+                    h.alignment,
                     encode_hex(sample.metadata()),
                     encode_hex(sample.payload()),
                     encode_hex(sample.frame_bytes()),
@@ -386,6 +387,7 @@ fn cmd_faulty_pub(args: &[String]) -> Result<(), String> {
     let service_name_str = parse_flag_value(args, "--service")?.ok_or("--service required")?;
     let max_meta = parse_usize(args, "--max-meta", DEFAULT_MAX_META)?;
     let max_payload = parse_usize(args, "--max-payload", DEFAULT_MAX_PAYLOAD)?;
+    let alignment_val = parse_usize(args, "--alignment", 16)?;
     let timeout_ms = parse_u64(args, "--timeout-ms", DEFAULT_TIMEOUT_MS)?;
     let wait_ready = parse_flag_values(args, "--wait-ready")?;
     let wait_done = parse_flag_values(args, "--wait-done")?;
@@ -394,7 +396,11 @@ fn cmd_faulty_pub(args: &[String]) -> Result<(), String> {
         wait_for_files(&wait_ready, timeout_ms)?;
     }
 
-    let max_frame_bytes = max_meta
+    let aligned_meta = max_meta
+        .checked_add(alignment_val.saturating_sub(1))
+        .ok_or("aligned max_meta overflow")?
+        & !alignment_val.saturating_sub(1);
+    let max_frame_bytes = aligned_meta
         .checked_add(max_payload)
         .ok_or("max frame bytes overflow")?;
 
@@ -410,7 +416,7 @@ fn cmd_faulty_pub(args: &[String]) -> Result<(), String> {
 
     let service_name =
         ServiceName::new(service_name_str).map_err(|e| format!("bad service name: {e:?}"))?;
-    let alignment = Alignment::new(8).ok_or("invalid alignment")?;
+    let alignment = Alignment::new(alignment_val).ok_or("invalid alignment")?;
 
     let service = node
         .service_builder(&service_name)
@@ -438,62 +444,122 @@ fn cmd_faulty_pub(args: &[String]) -> Result<(), String> {
 
     let pid = std::process::id();
     let faults = [
-        "bad-magic",
-        "bad-version",
-        "bad-flags",
+        "ups1-bad-version",
         "nonzero-reserved",
-        "payload-exceeds-max",
-        "length-mismatch",
-        "flip-payload-bit",
+        "bad-alignment-nonpow2",
+        "bad-alignment-below-min",
+        "payload-overlaps-metadata",
+        "empty-metadata",
+        "extent-exceeds-slice",
+        "misaligned-payload-offset",
         "valid-sentinel",
     ];
 
     for (idx, fault) in faults.iter().enumerate() {
         let seq = u64::try_from(idx).map_err(|_| "seq overflow")?;
-        let (meta, payload) = make_frame_bytes(DEFAULT_META_LEN, DEFAULT_PAYLOAD_LEN, 0x51, seq);
-        let mut combined = Vec::with_capacity(DEFAULT_META_LEN + DEFAULT_PAYLOAD_LEN);
-        combined.extend_from_slice(&meta);
-        combined.extend_from_slice(&payload);
-
-        let mut hdr = UProtocolShmHeader {
-            magic: UP_SHM_MAGIC,
-            version: UP_SHM_VERSION,
-            flags: FLAG_CRC64_XZ,
-            encoding_id: 0x0009,
-            metadata_len: u32::try_from(meta.len()).map_err(|_| "meta len")?,
-            payload_len: u32::try_from(payload.len()).map_err(|_| "payload len")?,
-            frame_seq: seq,
-            frame_crc64: 0,
-            reserved: 0,
+        let (hdr, region) = match *fault {
+            "ups1-bad-version" => {
+                // Retired UPS1 byte 0 = 0x55 ('U'), refused at Check 1 (`UnsupportedVersion`).
+                let (meta, payload) =
+                    make_frame_bytes(DEFAULT_META_LEN, DEFAULT_PAYLOAD_LEN, 0x51, seq);
+                let mut combined = Vec::with_capacity(meta.len() + payload.len());
+                combined.extend_from_slice(&meta);
+                combined.extend_from_slice(&payload);
+                let hdr = FaultyPeerHeader {
+                    version: b'U',
+                    reserved: [b'P', b'S', b'1', 0x01, 0x01, 0x02, 0x01],
+                    metadata_len: 32,
+                    payload_offset: 32,
+                    payload_len: 96,
+                    alignment: 16,
+                };
+                (hdr, combined)
+            }
+            "nonzero-reserved" => {
+                let (meta, payload) =
+                    make_frame_bytes(DEFAULT_META_LEN, DEFAULT_PAYLOAD_LEN, 0x51, seq);
+                let mut combined = Vec::with_capacity(meta.len() + payload.len());
+                combined.extend_from_slice(&meta);
+                combined.extend_from_slice(&payload);
+                let hdr = FaultyPeerHeader {
+                    version: 0,
+                    reserved: [0, 0, 0, 0, 0, 0, 0x01],
+                    metadata_len: 32,
+                    payload_offset: 32,
+                    payload_len: 96,
+                    alignment: 16,
+                };
+                (hdr, combined)
+            }
+            "bad-alignment-nonpow2" => {
+                let (meta, payload) =
+                    make_frame_bytes(DEFAULT_META_LEN, DEFAULT_PAYLOAD_LEN, 0x51, seq);
+                let mut combined = Vec::with_capacity(meta.len() + payload.len());
+                combined.extend_from_slice(&meta);
+                combined.extend_from_slice(&payload);
+                let hdr = FaultyPeerHeader::from(UProtocolShmHeader::new(32, 32, 96, 12));
+                (hdr, combined)
+            }
+            "bad-alignment-below-min" => {
+                let (meta, payload) =
+                    make_frame_bytes(DEFAULT_META_LEN, DEFAULT_PAYLOAD_LEN, 0x51, seq);
+                let mut combined = Vec::with_capacity(meta.len() + payload.len());
+                combined.extend_from_slice(&meta);
+                combined.extend_from_slice(&payload);
+                let hdr = FaultyPeerHeader::from(UProtocolShmHeader::new(32, 32, 96, 8));
+                (hdr, combined)
+            }
+            "payload-overlaps-metadata" => {
+                let (meta, payload) =
+                    make_frame_bytes(DEFAULT_META_LEN, DEFAULT_PAYLOAD_LEN, 0x51, seq);
+                let mut combined = Vec::with_capacity(meta.len() + payload.len());
+                combined.extend_from_slice(&meta);
+                combined.extend_from_slice(&payload);
+                let hdr = FaultyPeerHeader::from(UProtocolShmHeader::new(32, 16, 96, 16));
+                (hdr, combined)
+            }
+            "empty-metadata" => {
+                let (meta, payload) =
+                    make_frame_bytes(DEFAULT_META_LEN, DEFAULT_PAYLOAD_LEN, 0x51, seq);
+                let mut combined = Vec::with_capacity(meta.len() + payload.len());
+                combined.extend_from_slice(&meta);
+                combined.extend_from_slice(&payload);
+                let hdr = FaultyPeerHeader::from(UProtocolShmHeader::new(0, 16, 96, 16));
+                (hdr, combined)
+            }
+            "extent-exceeds-slice" => {
+                let (meta, payload) =
+                    make_frame_bytes(DEFAULT_META_LEN, DEFAULT_PAYLOAD_LEN, 0x51, seq);
+                let mut combined = Vec::with_capacity(meta.len() + payload.len());
+                combined.extend_from_slice(&meta);
+                combined.extend_from_slice(&payload);
+                // 32 + 97 = 129 > 128 actual slice bytes.
+                let hdr = FaultyPeerHeader::from(UProtocolShmHeader::new(32, 32, 97, 16));
+                (hdr, combined)
+            }
+            "misaligned-payload-offset" => {
+                // Service has alignment=16 (`base % 16 == 0`), so offset=12 fails Check 7.
+                let region = vec![0xAAu8; 22];
+                let hdr = FaultyPeerHeader::from(UProtocolShmHeader::new(5, 12, 6, 16));
+                (hdr, region)
+            }
+            "valid-sentinel" => {
+                // Exact `proto1` `v0_aligned_gap` frame (meta=5, gap=11 zeroes, payload=6, align=16).
+                let region = vec![
+                    0x4D, 0x45, 0x54, 0x41, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE,
+                ];
+                let hdr = FaultyPeerHeader::from(UProtocolShmHeader::new(5, 16, 6, 16));
+                (hdr, region)
+            }
+            other => return Err(format!("unknown fault case: {other}")),
         };
-        hdr.frame_crc64 = compute_frame_crc64(&hdr, &meta, &payload);
-
-        match *fault {
-            "bad-magic" => hdr.magic[0] ^= 0x01,
-            "bad-version" => hdr.version = 99,
-            "bad-flags" => hdr.flags = 0x80,
-            "nonzero-reserved" => hdr.reserved = 0xDEAD_BEEF,
-            "payload-exceeds-max" => {
-                hdr.payload_len = u32::try_from(max_payload.saturating_add(16))
-                    .map_err(|_| "payload_len overflow")?;
-            }
-            "length-mismatch" => {
-                hdr.payload_len = hdr.payload_len.saturating_sub(1);
-            }
-            "flip-payload-bit" => {
-                if let Some(b) = combined.get_mut(DEFAULT_META_LEN) {
-                    *b ^= 0x01;
-                }
-            }
-            "valid-sentinel" => {}
-            _ => {}
-        }
 
         let mut sample = publisher
-            .loan_slice(combined.len())
+            .loan_slice(region.len())
             .map_err(|e| format!("faulty-pub loan_slice ({fault}): {e:?}"))?;
-        sample.payload_mut().copy_from_slice(&combined);
-        *sample.user_header_mut() = FaultyPeerHeader::from(hdr);
+        sample.payload_mut().copy_from_slice(&region);
+        *sample.user_header_mut() = hdr;
         let delivered = sample
             .send()
             .map_err(|e| format!("faulty-pub send ({fault}): {e:?}"))?;
@@ -513,6 +579,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let frames = parse_usize(args, "--frames", 32)?;
     let meta_len = parse_usize(args, "--meta-len", DEFAULT_META_LEN)?;
     let payload_len = parse_usize(args, "--payload-len", DEFAULT_PAYLOAD_LEN)?;
+    let alignment = parse_usize(args, "--alignment", DEFAULT_ALIGNMENT)?;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -525,19 +592,22 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
 
     let start = Instant::now();
     let buffer_size = frames.max(16).to_string();
+    let align_str = alignment.to_string();
     let sub_child = Command::new(&exe)
         .args([
             "sub",
             "--root",
             &root,
             "--service",
-            "uprotocol/v1/bench/smoke",
+            "uprotocol/v0/bench/smoke",
             "--expect-valid",
             &frames.to_string(),
             "--max-meta",
             &meta_len.max(DEFAULT_MAX_META).to_string(),
             "--max-payload",
             &payload_len.max(DEFAULT_MAX_PAYLOAD).to_string(),
+            "--alignment",
+            &align_str,
             "--buffer-size",
             &buffer_size,
             "--ready-file",
@@ -556,7 +626,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             "--root",
             &root,
             "--service",
-            "uprotocol/v1/bench/smoke",
+            "uprotocol/v0/bench/smoke",
             "--count",
             &frames.to_string(),
             "--meta-len",
@@ -567,6 +637,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             &meta_len.max(DEFAULT_MAX_META).to_string(),
             "--max-payload",
             &payload_len.max(DEFAULT_MAX_PAYLOAD).to_string(),
+            "--alignment",
+            &align_str,
             "--buffer-size",
             &buffer_size,
             "--wait-ready",
