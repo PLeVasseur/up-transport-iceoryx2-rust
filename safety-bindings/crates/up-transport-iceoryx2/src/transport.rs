@@ -4,6 +4,7 @@
 
 use core::alloc::Layout;
 use core::fmt;
+use core::sync::atomic::{compiler_fence, Ordering};
 
 use iceoryx2::config::Config;
 use iceoryx2::node::{Node, NodeBuilder};
@@ -37,6 +38,112 @@ const MAX_POOL_BUCKETS: usize = (1usize << 24) - 2;
 /// Conservative byte headroom for `iceoryx2_cal::dynamic_storage`'s wrapper header alongside the
 /// pool payload and allocator management buffers.
 const STORAGE_HEADER_HEADROOM: usize = 4096;
+
+const WORD_BYTES: usize = core::mem::size_of::<usize>();
+const WORD_ALIGN: usize = core::mem::align_of::<usize>();
+const WORD_SHIFT: u32 = WORD_BYTES.trailing_zeros();
+
+const _: () = {
+    assert!(WORD_BYTES.is_power_of_two());
+    assert!(WORD_BYTES == WORD_ALIGN);
+    assert!((1usize << WORD_SHIFT) == WORD_BYTES);
+};
+
+/// Overwrites `len` contiguous bytes starting at `ptr` with `0u8` using aligned `usize`-wide
+/// volatile stores (with byte-wise volatile stores for unaligned head/tail edges), followed by
+/// `compiler_fence(Ordering::SeqCst)` so LLVM cannot dead-store-eliminate unsent-slot erasure.
+///
+/// # Safety
+/// `ptr` must be valid for writes of `len` contiguous bytes within one live allocated object and
+/// uniquely accessible for the duration of this call.
+#[inline(never)]
+#[allow(unsafe_code)]
+#[deny(unsafe_op_in_unsafe_fn)]
+unsafe fn volatile_zero_raw(ptr: *mut u8, len: usize) {
+    if len == 0 {
+        compiler_fence(Ordering::SeqCst);
+        return;
+    }
+
+    let prefix = ptr.align_offset(WORD_ALIGN).min(len);
+
+    let mut i = 0usize;
+    while i < prefix {
+        // SAFETY: `i < prefix <= len`, so `ptr.add(i)` stays within the caller-valid range with
+        // original pointer provenance intact.
+        let byte_ptr = unsafe { ptr.add(i) };
+        // SAFETY: `byte_ptr` is uniquely valid for a 1-byte volatile store.
+        unsafe { core::ptr::write_volatile(byte_ptr, 0u8) };
+        i = i.wrapping_add(1);
+    }
+
+    let remaining = len.wrapping_sub(prefix);
+    let word_count = remaining.wrapping_shr(WORD_SHIFT);
+    if word_count > 0 {
+        // SAFETY: `word_count > 0` implies `prefix < len <= isize::MAX < usize::MAX`, so
+        // `align_offset` succeeded and `ptr.add(prefix)` is within the caller-valid range,
+        // aligned to `WORD_ALIGN`, with original pointer provenance intact.
+        let word_base = unsafe { ptr.add(prefix) }.cast::<usize>();
+        let mut w = 0usize;
+        while w < word_count {
+            // SAFETY: `prefix + (w + 1) * WORD_BYTES <= len`, so `word_base.add(w)` is in bounds.
+            let word_ptr = unsafe { word_base.add(w) };
+            // SAFETY: `word_ptr` is `WORD_ALIGN`-aligned and uniquely valid for a `usize` store.
+            unsafe { core::ptr::write_volatile(word_ptr, 0usize) };
+            w = w.wrapping_add(1);
+        }
+    }
+
+    let tail_start = prefix.wrapping_add(word_count.wrapping_shl(WORD_SHIFT));
+    let mut t = tail_start;
+    while t < len {
+        // SAFETY: `t < len`, so `ptr.add(t)` stays within the caller-valid range with original
+        // pointer provenance intact.
+        let byte_ptr = unsafe { ptr.add(t) };
+        // SAFETY: `byte_ptr` is uniquely valid for a 1-byte volatile store.
+        unsafe { core::ptr::write_volatile(byte_ptr, 0u8) };
+        t = t.wrapping_add(1);
+    }
+
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Volatile-zeroes every byte of `bytes` (`0..bytes.len()`) followed by
+/// `compiler_fence(Ordering::SeqCst)`.
+#[allow(unsafe_code)]
+fn volatile_zero_bytes(bytes: &mut [u8]) {
+    // SAFETY: `bytes` is uniquely borrowed and valid for `bytes.len()` contiguous byte writes
+    // within a single live allocation.
+    unsafe { volatile_zero_raw(bytes.as_mut_ptr(), bytes.len()) };
+}
+
+/// Volatile-zeroes every byte of `header` (`0..size_of::<UProtocolShmHeader>()`) using byte-wise
+/// `core::ptr::write_volatile` stores followed by `compiler_fence(Ordering::SeqCst)`.
+#[inline(never)]
+#[allow(unsafe_code)]
+fn volatile_zero_header(header: &mut UProtocolShmHeader) {
+    const _: () = {
+        assert!(!core::mem::needs_drop::<UProtocolShmHeader>());
+        assert!(core::mem::size_of::<UProtocolShmHeader>() == crate::header::HEADER_SIZE);
+    };
+
+    let len = core::mem::size_of::<UProtocolShmHeader>();
+    let ptr = core::ptr::from_mut(header).cast::<u8>();
+    let mut i = 0usize;
+    while i < len {
+        // SAFETY: `header` is uniquely borrowed for `size_of::<UProtocolShmHeader>()` contiguous
+        // bytes within one live allocation and `i < len`, so `ptr.add(i)` stays in bounds with
+        // original pointer provenance intact.
+        let byte_ptr = unsafe { ptr.add(i) };
+        // SAFETY: `byte_ptr` is uniquely valid for a 1-byte volatile store, and
+        // `UProtocolShmHeader` is a padding-free `#[repr(C)]` POD struct whose all-zero bit
+        // pattern is valid (`UProtocolShmHeader::default()`).
+        unsafe { core::ptr::write_volatile(byte_ptr, 0u8) };
+        i = i.wrapping_add(1);
+    }
+
+    compiler_fence(Ordering::SeqCst);
+}
 
 /// Checked power-of-two upward alignment mirroring `iceoryx2_bb_elementary::math::align`.
 ///
@@ -537,9 +644,10 @@ pub struct PublishReceipt {
 /// Exclusive write guard for an initialized, unsent shared-memory sample.
 ///
 /// Owns the underlying `iceoryx2::sample_mut::SampleMut` directly with no shadow refcount table.
-/// If dropped without calling [`Self::send`], all loaned payload bytes and the user header are
-/// zeroed before the slot is returned to iceoryx2. Once [`Self::send`] is invoked, the frame is
-/// never mutated again.
+/// If dropped without calling [`Self::send`], the entire loaned byte slice (`0..loaned_len`) and
+/// all 40 bytes of [`UProtocolShmHeader`] are volatile-zeroed (`core::ptr::write_volatile` +
+/// `compiler_fence(Ordering::SeqCst)`) before the slot is returned to iceoryx2. Once [`Self::send`]
+/// is invoked, the frame is never mutated again.
 pub struct LoanedFrame {
     sample: Option<SampleMut<ipc::Service, [u8], UProtocolShmHeader>>,
     encoding_id: u16,
@@ -598,13 +706,13 @@ impl LoanedFrame {
     ///
     /// Consumes `self` so no bytes can be mutated after handoff to iceoryx2.
     pub fn send(mut self) -> Result<PublishReceipt, TransportError> {
-        let mut sample = self.sample.take().ok_or(TransportError::SendFailed)?;
         let total_len = self
             .metadata_len
             .checked_add(self.payload_len)
             .ok_or(TransportError::LengthOverflow)?;
 
         let header = {
+            let sample = self.sample.as_ref().ok_or(TransportError::SendFailed)?;
             let bytes = sample.payload();
             let metadata = bytes
                 .get(..self.metadata_len)
@@ -616,6 +724,7 @@ impl LoanedFrame {
                 .ok_or(TransportError::LengthOverflow)?
         };
 
+        let mut sample = self.sample.take().ok_or(TransportError::SendFailed)?;
         *sample.user_header_mut() = header;
 
         let delivered_subscribers = sample.send().map_err(|_| TransportError::SendFailed)?;
@@ -631,9 +740,11 @@ impl LoanedFrame {
 impl Drop for LoanedFrame {
     fn drop(&mut self) {
         if let Some(mut sample) = self.sample.take() {
-            // Unsent loan remains exclusively owned by this publisher: wipe bytes before return.
-            sample.payload_mut().fill(0);
-            *sample.user_header_mut() = UProtocolShmHeader::default();
+            // Unsent loan remains exclusively owned by this publisher: volatile-scrub every byte
+            // of the loaned slice (`0..loaned_len`) and all 40 bytes of `UProtocolShmHeader`
+            // before returning the chunk to `iceoryx2`'s pool.
+            volatile_zero_bytes(sample.payload_mut());
+            volatile_zero_header(sample.user_header_mut());
         }
     }
 }
@@ -1406,6 +1517,266 @@ mod tests {
             let loan3 = pub_port.loan_frame(1, 16, 16)?;
             drop(loan2);
             drop(loan3);
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&root);
+        result
+    }
+
+    fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        if needle.is_empty() {
+            return Some(0);
+        }
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+
+    fn find_publisher_shm_data_file(pub_id: u128) -> Result<std::path::PathBuf, TransportError> {
+        let suffix = format!("_{pub_id}.data");
+        let entries = std::fs::read_dir("/dev/shm").map_err(|_| TransportError::ReceiveFailed)?;
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.ends_with(&suffix) {
+                    return Ok(entry.path());
+                }
+            }
+        }
+        Err(TransportError::ReceiveFailed)
+    }
+
+    #[allow(unsafe_code)]
+    fn read_header_raw_bytes(header: &UProtocolShmHeader) -> [u8; crate::header::HEADER_SIZE] {
+        let mut out = [0u8; crate::header::HEADER_SIZE];
+        let src = core::ptr::from_ref(header).cast::<u8>();
+        for (i, dst) in out.iter_mut().enumerate() {
+            // SAFETY: `i < HEADER_SIZE == size_of::<UProtocolShmHeader>()` and `header` is a
+            // live padding-free `#[repr(C)]` POD value; reading each byte via `read_volatile`
+            // stays within bounds and avoids compiler caching across volatile scrubs.
+            *dst = unsafe { core::ptr::read_volatile(src.add(i)) };
+        }
+        out
+    }
+
+    fn make_nonzero_header() -> UProtocolShmHeader {
+        UProtocolShmHeader {
+            magic: crate::header::UP_SHM_MAGIC,
+            version: crate::header::UP_SHM_VERSION,
+            flags: 0xFF,
+            encoding_id: 0xCAFE,
+            metadata_len: 0x1122_3344,
+            payload_len: 0x5566_7788,
+            frame_seq: 0x0102_0304_0506_0708,
+            frame_crc64: 0xA1A2_A3A4_A5A6_A7A8,
+            reserved: 0xDEAD_BEEF_CAFE_BABE,
+        }
+    }
+
+    #[test]
+    fn volatile_zero_bytes_wipes_all_alignments_lengths_and_tail_bytes() {
+        const SENTINEL: u8 = 0xA5;
+        #[repr(C, align(16))]
+        struct AlignedBuf([u8; 128]);
+
+        for offset in 0usize..16 {
+            for len in 0usize..=80 {
+                let mut buf = AlignedBuf([SENTINEL; 128]);
+                let end = offset.wrapping_add(len);
+                let written_len = len / 2;
+                if let Some(target) = buf.0.get_mut(offset..end) {
+                    if let Some((used, tail)) = target.split_at_mut_checked(written_len) {
+                        used.fill(0xDE);
+                        tail.fill(0xAD);
+                    }
+                    volatile_zero_bytes(target);
+                }
+
+                if let Some(head) = buf.0.get(..offset) {
+                    assert!(
+                        head.iter().all(|&b| b == SENTINEL),
+                        "head sentinel clobbered at offset={offset} len={len}"
+                    );
+                }
+                if let Some(wiped) = buf.0.get(offset..end) {
+                    assert!(
+                        wiped.iter().all(|&b| b == 0),
+                        "non-zero byte remained after volatile_zero_bytes at offset={offset} len={len}"
+                    );
+                }
+                if let Some(after) = buf.0.get(end..) {
+                    assert!(
+                        after.iter().all(|&b| b == SENTINEL),
+                        "tail sentinel clobbered at offset={offset} len={len}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn volatile_zero_header_wipes_all_40_bytes_on_aligned_buffer() {
+        #[repr(C, align(8))]
+        struct AlignedHeader(UProtocolShmHeader);
+
+        let mut aligned = AlignedHeader(make_nonzero_header());
+        assert_eq!(
+            core::ptr::from_ref(&aligned.0).align_offset(crate::header::HEADER_ALIGN),
+            0
+        );
+
+        let before = read_header_raw_bytes(&aligned.0);
+        assert!(
+            before.iter().all(|&b| b != 0),
+            "every byte of test header must start non-zero"
+        );
+
+        volatile_zero_header(&mut aligned.0);
+
+        let after = read_header_raw_bytes(&aligned.0);
+        assert_eq!(after, [0u8; crate::header::HEADER_SIZE]);
+        assert_eq!(aligned.0, UProtocolShmHeader::default());
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn unsent_loan_drop_volatile_scrubs_recycled_slot_and_header_in_live_shm(
+    ) -> Result<(), TransportError> {
+        let root = temp_root("unsent-scrub");
+        let cfg = ShmServiceConfig::new("uprotocol/v1/unit/unsent_scrub", 32, 96)
+            .with_root_path(&root)
+            .with_max_publishers(1)
+            .with_max_subscribers(1)
+            .with_max_loaned_samples(1)
+            .with_subscriber_max_buffer_size(1)
+            .with_subscriber_max_borrowed_samples(1);
+
+        let result = (|| -> Result<(), TransportError> {
+            let sub = Iceoryx2ShmSubscriber::open_or_create(&cfg)?;
+            let mut pub_port = Iceoryx2ShmPublisher::open_or_create(&cfg)?;
+            pub_port.update_connections()?;
+            sub.update_connections()?;
+
+            let pub_id = pub_port.publisher.id().value();
+            let shm_path = find_publisher_shm_data_file(pub_id)?;
+
+            let pid_seed = u8::try_from(std::process::id() & 0x7F).unwrap_or(1) | 0x01;
+            let mut canary_meta = [0u8; 32];
+            for (idx, b) in canary_meta.iter_mut().enumerate() {
+                let raw = u8::try_from(idx.wrapping_mul(7).wrapping_add(0x31) & 0xFF).unwrap_or(1);
+                *b = (raw ^ pid_seed) | 0x01;
+            }
+            let mut canary_payload = [0u8; 96];
+            for (idx, b) in canary_payload.iter_mut().enumerate() {
+                // Distinct prefix vs tail bytes so both written prefix and tail bytes are checked.
+                let tag = if idx < 16 { 0x41u8 } else { 0x83u8 };
+                let raw = u8::try_from(idx.wrapping_mul(11).wrapping_add(usize::from(tag)) & 0xFF)
+                    .unwrap_or(1);
+                *b = (raw ^ pid_seed) | 0x01;
+            }
+            let mut full_canary = [0u8; 128];
+            if let Some((m, p)) = full_canary.split_at_mut_checked(32) {
+                m.copy_from_slice(&canary_meta);
+                p.copy_from_slice(&canary_payload);
+            }
+            assert!(full_canary.iter().all(|&b| b != 0));
+
+            let nonzero_hdr = make_nonzero_header();
+            let hdr_bytes = read_header_raw_bytes(&nonzero_hdr);
+            assert!(hdr_bytes.iter().all(|&b| b != 0));
+
+            let orig_payload_addr: usize;
+            let hdr_offset: usize;
+            let payload_offset: usize;
+
+            {
+                let mut unsent = pub_port.loan_frame(0x0042, 32, 96)?;
+                unsent.metadata_mut().copy_from_slice(&canary_meta);
+                unsent.payload_mut().copy_from_slice(&canary_payload);
+                {
+                    let raw_sample = unsent.sample.as_mut().ok_or(TransportError::LoanFailed)?;
+                    *raw_sample.user_header_mut() = nonzero_hdr;
+                    orig_payload_addr = raw_sample.payload().as_ptr().addr();
+                }
+
+                // Confirm BOTH header bytes and full 128-byte payload canary are live in `/dev/shm`
+                // BEFORE `LoanedFrame::drop` runs.
+                let shm_before =
+                    std::fs::read(&shm_path).map_err(|_| TransportError::ReceiveFailed)?;
+                hdr_offset =
+                    find_subslice(&shm_before, &hdr_bytes).ok_or(TransportError::ReceiveFailed)?;
+                payload_offset = find_subslice(&shm_before, &full_canary)
+                    .ok_or(TransportError::ReceiveFailed)?;
+                assert!(
+                    hdr_offset < payload_offset,
+                    "user header must precede payload inside iceoryx2 chunk"
+                );
+            }
+            // `unsent` dropped without sending.
+            assert!(sub.receive()?.is_none());
+
+            // Observation A: Immediately inspect live `/dev/shm` BEFORE any subsequent loan.
+            // Both the 40-byte `UProtocolShmHeader` and all 128 loaned bytes MUST be zeroed.
+            let shm_after = std::fs::read(&shm_path).map_err(|_| TransportError::ReceiveFailed)?;
+            let wiped_hdr = shm_after
+                .get(hdr_offset..hdr_offset.saturating_add(crate::header::HEADER_SIZE))
+                .ok_or(TransportError::ReceiveFailed)?;
+            assert_eq!(
+                wiped_hdr,
+                &[0u8; crate::header::HEADER_SIZE],
+                "unsent LoanedFrame::drop must volatile-scrub all 40 header bytes in live SHM"
+            );
+            let wiped_payload = shm_after
+                .get(payload_offset..payload_offset.saturating_add(128))
+                .ok_or(TransportError::ReceiveFailed)?;
+            assert_eq!(
+                wiped_payload, &[0u8; 128],
+                "unsent LoanedFrame::drop must volatile-scrub all 128 loaned bytes in live SHM"
+            );
+            assert!(find_subslice(&shm_after, &full_canary).is_none());
+            assert!(find_subslice(&shm_after, &hdr_bytes).is_none());
+
+            // Observation B: Immediately re-loan via raw `iceoryx2::Publisher::loan_slice_uninit`
+            // (which does NOT zero payload bytes) and confirm LIFO reuse of the EXACT same chunk
+            // exposes all-zero recycled payload bytes.
+            // (Note: `iceoryx2::Publisher::loan_chunk` unconditionally overwrites `user_header`
+            // with `Default::default()` on re-loan, so header drop-scrub is proven by Observation A.)
+            {
+                let reloan = pub_port
+                    .publisher
+                    .loan_slice_uninit(128)
+                    .map_err(|_| TransportError::LoanFailed)?;
+                let reloan_slice = reloan.payload();
+                assert_eq!(
+                    reloan_slice.as_ptr().addr(),
+                    orig_payload_addr,
+                    "iceoryx2 0.11.0 static pool must LIFO-recycle the exact same chunk"
+                );
+                for (idx, cell) in reloan_slice.iter().enumerate() {
+                    // SAFETY: This exact SHM chunk (`orig_payload_addr`) had all 128 bytes
+                    // initialized by the prior loan and drop scrub; `u8` has no invalid bit patterns.
+                    let byte = unsafe { core::ptr::read_volatile(cell.as_ptr()) };
+                    assert_eq!(
+                        byte, 0,
+                        "recycled uninit slot byte {idx} was not scrubbed to 0"
+                    );
+                }
+            }
+
+            // Observation C: A sent frame MUST NOT be mutated or scrubbed, even if another unsent
+            // loan is acquired and dropped while the subscriber holds `ReceivedSample`.
+            let sent_meta = [0x3Cu8; 32];
+            let sent_payload = [0x7Eu8; 96];
+            let receipt = pub_port.publish(0x0043, &sent_meta, &sent_payload)?;
+            assert_eq!(receipt.delivered_subscribers, 1);
+            let rx = sub.receive()?.ok_or(TransportError::ReceiveFailed)?;
+            {
+                let mut another_unsent = pub_port.loan_frame(0x0044, 32, 96)?;
+                another_unsent.metadata_mut().fill(0xEE);
+                another_unsent.payload_mut().fill(0xDD);
+            }
+            assert_eq!(rx.header(), &receipt.header);
+            assert_eq!(rx.metadata(), &sent_meta);
+            assert_eq!(rx.payload(), &sent_payload);
+
             Ok(())
         })();
 
