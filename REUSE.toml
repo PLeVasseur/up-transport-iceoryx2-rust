@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Contributors to the Eclipse uProtocol project
+# SPDX-License-Identifier: Apache-2.0
+
+version = 1
+
+[[annotations]]
+path = "**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "Contributors to the Eclipse uProtocol project"
+SPDX-License-Identifier = "Apache-2.0"

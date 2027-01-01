@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: Apache-2.0
+# Stock cargo-deny policy for `up-transport-iceoryx2-rust`.
+
+[graph]
+all-features = false
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+]
+
+[advisories]
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+ignore = []
+
+[licenses]
+confidence-threshold = 0.93
+allow = [
+  "Apache-2.0",
+  "MIT",
+  "BSD-3-Clause",
+  "0BSD",
+  "ISC",
+  "Unicode-3.0",
+]
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+allow-workspace = true
+highlight = "all"
+deny = [
+  { crate = "tokio", reason = "safety-bindings transport must not pull an async runtime" },
+  { crate = "prost", reason = "safety-bindings transport is wire-agnostic and must not pull prost" },
+  { crate = "zenoh", reason = "iceoryx2 transport repo must link only exact-pinned iceoryx2" },
+  { crate = "paho-mqtt", reason = "iceoryx2 transport repo must link only exact-pinned iceoryx2" },
+  { crate = "rumqttc", reason = "iceoryx2 transport repo must link only exact-pinned iceoryx2" },
+]
+# Exact locked transitive duplicates strictly inside upstream `iceoryx2 = "=0.11.0"`:
+skip = [
+  { crate = "shlex@1.3.0", reason = "bindgen 0.72.1 build-dep in iceoryx2-pal-posix 0.11.0 vs cc 1.16.0" },
+  { crate = "syn@2.0.119", reason = "iceoryx2-bb-derive-macros/enum-iterator-derive/bindgen in iceoryx2 0.11.0 vs serde_derive/thiserror-impl" },
+  { crate = "winnow@0.7.15", reason = "toml 0.9.12 in iceoryx2 0.11.0 vs toml_parser 1.1.7" },
+]
+
+[bans.build]
+executables = "deny"
+interpreted = "allow"
+include-dependencies = true
+include-archives = true
+# Upstream libloading 0.8.9 (build-dep of bindgen 0.72.1 in iceoryx2-pal-posix 0.11.0)
+# ships two Windows PE test fixtures under tests/ that are never executed on Linux.
+bypass = [
+  { crate = "libloading@0.8.9", allow = [
+    { path = "tests/nagisa32.dll", checksum = "5c69b2bd9c8a6ad04165c221075fc9fade1dd66ca697399ace528a5a62328e36" },
+    { path = "tests/nagisa64.dll", checksum = "e20b95e3036f3289421abd100760874d4f455afd33c3b5b64fec56b191f7d477" },
+  ] },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

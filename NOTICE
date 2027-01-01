@@ -1,0 +1,21 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+# Notices for Eclipse uProtocol (`up-transport-iceoryx2-rust`)
+
+This content is produced and maintained for the Eclipse uProtocol project.
+Project home: <https://projects.eclipse.org/projects/automotive.uprotocol>
+
+## Trademarks
+Eclipse uProtocol is a trademark of the Eclipse Foundation. Eclipse, and the
+Eclipse Logo are registered trademarks of the Eclipse Foundation.
+
+## Copyright & Declared Project Licenses
+All content is the property of the respective authors or their employers (see
+git history). This program and the accompanying materials are made available
+under the Apache License, Version 2.0 (<https://www.apache.org/licenses/LICENSE-2.0>).
+SPDX-License-Identifier: Apache-2.0
+
+## Third-party Content
+`safety-bindings/` (`up-transport-iceoryx2`) is a `#![no_std]` Edition 2021
+Rust library crate linking exact-pinned `iceoryx2 = "=0.11.0"` with
+`default-features = false` behind a documented AoU/SEooC boundary (see
+`safety-bindings/Cargo.toml`, `safety-bindings/Cargo.lock`, and `deny.toml`).

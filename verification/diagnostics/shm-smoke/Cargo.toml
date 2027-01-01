@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: Apache-2.0
+# Standalone diagnostic lane for real multi-process iceoryx2 0.11.0 SHM verification
+# and CLI smoke helper (`up-iox2-bench`). Keeps `safety-bindings/` strictly `#![no_std]`.
+[workspace]
+
+[package]
+name = "up-transport-iceoryx2-diag-shm-smoke"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+publish = false
+description = "Real 2-process SHM integration tests and CLI helper for up-transport-iceoryx2"
+
+[[bin]]
+name = "up-iox2-bench"
+path = "src/main.rs"
+
+[dependencies]
+up-transport-iceoryx2 = { path = "../../../safety-bindings/crates/up-transport-iceoryx2" }
+iceoryx2 = { version = "=0.11.0", default-features = false }
+
+[profile.release]
+overflow-checks = true
+
+[lints.rust]
+dead_code = "deny"
+unreachable_pub = "deny"
+unused_must_use = "deny"
+unexpected_cfgs = "deny"
+
+[lints.clippy]
+ignore_without_reason = "deny"
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_possible_wrap = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"

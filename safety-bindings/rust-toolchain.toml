@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# Exact pinned toolchain for `safety-bindings/` (Edition 2021, MSRV 1.89).
+
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

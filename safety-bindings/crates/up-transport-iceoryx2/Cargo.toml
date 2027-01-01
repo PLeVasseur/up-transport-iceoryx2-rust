@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "up-transport-iceoryx2"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+description = "Eclipse uProtocol safety-bindings shared-memory transport over exact-pinned iceoryx2 0.11.0"
+repository = "https://github.com/PLeVasseur/up-transport-iceoryx2-rust"
+publish = false
+
+[dependencies]
+iceoryx2 = { version = "=0.11.0", default-features = false }
+
+[lints]
+workspace = true

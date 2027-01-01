@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: Apache-2.0
+# PRODUCTION = NO-GO · SILICON_QUALIFICATION = NO-GO · ASIL-B = NO-GO
+# QEMU_EMULATED_ONLY · PRODUCT_QUALIFICATION_PASS = false
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - proven-from-scratch
+  pull_request:
+    branches:
+      - main
+      - proven-from-scratch
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "ci-${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUST_TOOLCHAIN: "1.100.1"
+  CARGO_DENY_VERSION: "0.22.3"
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: "never"
+  UP_DISCLOSURES: >-
+    PRODUCTION = NO-GO · SILICON_QUALIFICATION = NO-GO · ASIL-B = NO-GO ·
+    QEMU_EMULATED_ONLY · PRODUCT_QUALIFICATION_PASS = false
+
+jobs:
+  safety-bindings:
+    if: github.event_name != 'pull_request_target'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.100.1 toolchain and cargo-deny
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal \
+            --component rustfmt --component clippy
+
+          case "$(uname -m)" in
+            x86_64)
+              triple=x86_64-unknown-linux-musl
+              dsha=f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+              ;;
+            aarch64 | arm64)
+              triple=aarch64-unknown-linux-musl
+              dsha=7058ed596d0c395c793f8b9da2a5f9c1701bcf80988bead0e3774b30fc15b68d
+              ;;
+            *)
+              echo "::error::Unsupported arch: $(uname -m)"
+              exit 1
+              ;;
+          esac
+          tmp="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp"' EXIT
+          curl --proto '=https' --tlsv1.2 --proto-redir '=https' \
+            --connect-timeout 30 --max-time 300 --retry 2 \
+            -fsSL -o "$tmp/cargo-deny.tgz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-${triple}.tar.gz"
+          printf '%s  %s\n' "$dsha" "$tmp/cargo-deny.tgz" | sha256sum -c --strict -
+          tar -xzf "$tmp/cargo-deny.tgz" -C "$tmp" --no-same-owner --no-same-permissions
+          mkdir -p "$HOME/.local/bin"
+          install -m 0755 \
+            "$tmp/cargo-deny-${CARGO_DENY_VERSION}-${triple}/cargo-deny" \
+            "$HOME/.local/bin/cargo-deny"
+          printf '%s\n' "$HOME/.local/bin" >>"$GITHUB_PATH"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: >-
+            iox2-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{
+            hashFiles('safety-bindings/Cargo.lock', 'verification/diagnostics/shm-smoke/Cargo.lock') }}
+          restore-keys: >-
+            iox2-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: Verify safety-bindings (+1.100.1)
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest="safety-bindings/Cargo.toml"
+          cargo "+${RUST_TOOLCHAIN}" fmt --manifest-path "$manifest" --check
+          cargo "+${RUST_TOOLCHAIN}" clippy --manifest-path "$manifest" \
+            --all-targets --locked -- -D warnings
+          cargo "+${RUST_TOOLCHAIN}" test --manifest-path "$manifest" \
+            --locked -- --nocapture
+          RUSTDOCFLAGS="-D warnings" cargo "+${RUST_TOOLCHAIN}" doc \
+            --manifest-path "$manifest" --locked --no-deps
+          cargo deny --manifest-path "$manifest" --config deny.toml --locked \
+            check bans licenses sources
+
+      - name: Verify multi-process SHM diagnostics (+1.100.1)
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest="verification/diagnostics/shm-smoke/Cargo.toml"
+          cargo "+${RUST_TOOLCHAIN}" fmt --manifest-path "$manifest" --check
+          cargo "+${RUST_TOOLCHAIN}" clippy --manifest-path "$manifest" \
+            --all-targets --locked -- -D warnings
+          cargo "+${RUST_TOOLCHAIN}" test --manifest-path "$manifest" \
+            --locked -- --nocapture
+          cargo "+${RUST_TOOLCHAIN}" run --manifest-path "$manifest" \
+            --locked -- bench --frames 64 --meta-len 32 --payload-len 96
+          cargo deny --manifest-path "$manifest" --config deny.toml --locked \
+            check bans licenses sources
+
+      - name: Record mandatory disclosures
+        if: always()
+        shell: bash
+        run: |
+          printf '### safety-bindings\n> %s\n' "$UP_DISCLOSURES" \
+            >>"${GITHUB_STEP_SUMMARY:-/dev/null}"

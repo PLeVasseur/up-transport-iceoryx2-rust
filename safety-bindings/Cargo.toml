@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Safety-only iceoryx2 0.11.0 SHM transport workspace (no `qm/` shell).
+[workspace]
+members = ["crates/up-transport-iceoryx2"]
+resolver = "2"
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+overflow-checks = true
+codegen-units = 1
+
+[workspace.lints.rust]
+dead_code = "deny"
+unreachable_pub = "deny"
+missing_docs = "deny"
+missing_debug_implementations = "deny"
+unused_must_use = "deny"
+unexpected_cfgs = "deny"
+
+[workspace.lints.clippy]
+ignore_without_reason = "deny"
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_possible_wrap = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
