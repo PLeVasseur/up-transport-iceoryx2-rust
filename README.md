@@ -50,8 +50,8 @@ Safety-only Eclipse uProtocol shared-memory transport binding over exact-pinned 
 Verified against `safety-bindings/Cargo.lock` with `rustc 1.100.1`:
 
 - Direct dependencies of `up-transport-iceoryx2`: `1` (`iceoryx2 v0.11.0 []`, zero features enabled).
-- Unique crates in `cargo tree --locked -e normal`: `70` (`up-transport-iceoryx2` + `69` transitive crates in `iceoryx2 0.11.0`).
-- Unique crates in `cargo tree --locked -e normal,build`: `93` (`up-transport-iceoryx2` + `92` transitive normal/build crates).
+- Unique crates in `cargo tree --locked --offline --no-dedupe --prefix none -e normal | sort -u | wc -l`: `51` (`up-transport-iceoryx2` + `50` transitive crates in `iceoryx2 0.11.0`).
+- Unique crates in `cargo tree --locked --offline --no-dedupe --prefix none -e normal,build | sort -u | wc -l`: `74` (`up-transport-iceoryx2` + `73` transitive normal/build crates).
 - Total `[[package]]` entries in `safety-bindings/Cargo.lock`: `105` (includes inactive platform targets declared in upstream manifests).
 - Three locked transitive duplicate versions inside upstream `iceoryx2 0.11.0` are explicitly recorded in `deny.toml` (`shlex@1.3.0`, `syn@2.0.119`, `winnow@0.7.15`), along with SHA-256-pinned bypasses for two unused Windows test fixtures (`tests/nagisa32.dll`, `tests/nagisa64.dll`) packaged in upstream `libloading@0.8.9`.
 

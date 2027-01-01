@@ -2,6 +2,7 @@
 //! Direct-ownership `Iceoryx2ShmPublisher` and `Iceoryx2ShmSubscriber` over
 //! `iceoryx2::service::ipc::Service` dynamic `[u8]` slices with [`UProtocolShmHeader`].
 
+use core::alloc::Layout;
 use core::fmt;
 
 use iceoryx2::config::Config;
@@ -17,10 +18,265 @@ use iceoryx2::prelude::{
 use iceoryx2::sample::Sample;
 use iceoryx2::sample_mut::SampleMut;
 use iceoryx2::service::header::payload_header::PayloadHeader;
+use iceoryx2::service::header::publish_subscribe::Header as PublishSubscribeHeader;
 use iceoryx2::service::port_factory::publish_subscribe::PortFactory;
+use iceoryx2::service::port_factory::PortFactory as _;
+use iceoryx2::service::static_config::message_type_details::MessageTypeDetails;
+use iceoryx2::service::static_config::publish_subscribe::StaticConfig as PublishSubscribeStaticConfig;
 
 use crate::error::{FrameError, TransportError};
 use crate::header::{UProtocolShmHeader, ValidatedFrameLayout};
+
+/// Maximum valid Rust `Layout` byte size (`isize::MAX` as `usize` without signed casts).
+const MAX_LAYOUT_SIZE: usize = isize::MAX.unsigned_abs();
+
+/// Upper bound on static pool buckets matching `iceoryx2_bb_lock_free::mpmc::unique_index_set`'s
+/// `capacity < 2^24 - 1` invariant.
+const MAX_POOL_BUCKETS: usize = (1usize << 24) - 2;
+
+/// Conservative byte headroom for `iceoryx2_cal::dynamic_storage`'s wrapper header alongside the
+/// pool payload and allocator management buffers.
+const STORAGE_HEADER_HEADROOM: usize = 4096;
+
+/// Checked power-of-two upward alignment mirroring `iceoryx2_bb_elementary::math::align`.
+///
+/// Returns `None` if `alignment` is zero, not a power of two, or `value + (alignment - 1)`
+/// would overflow `usize`.
+const fn checked_align_up(value: usize, alignment: usize) -> Option<usize> {
+    if !alignment.is_power_of_two() {
+        return None;
+    }
+    let mask = alignment - 1;
+    match value.checked_add(mask) {
+        Some(sum) => Some(sum & !mask),
+        None => None,
+    }
+}
+
+/// Extracted `iceoryx2` message type sizes and alignments used for checked chunk layout validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChunkLayoutSpec {
+    header_size: usize,
+    header_align: usize,
+    user_header_size: usize,
+    user_header_align: usize,
+    payload_elem_size: usize,
+    payload_align: usize,
+}
+
+impl ChunkLayoutSpec {
+    const fn for_requested(payload_align: usize) -> Self {
+        Self {
+            header_size: core::mem::size_of::<PublishSubscribeHeader>(),
+            header_align: core::mem::align_of::<PublishSubscribeHeader>(),
+            user_header_size: core::mem::size_of::<UProtocolShmHeader>(),
+            user_header_align: core::mem::align_of::<UProtocolShmHeader>(),
+            payload_elem_size: core::mem::size_of::<u8>(),
+            payload_align,
+        }
+    }
+
+    fn from_message_type_details(details: &MessageTypeDetails) -> Self {
+        Self {
+            header_size: details.header.size(),
+            header_align: details.header.alignment(),
+            user_header_size: details.user_header.size(),
+            user_header_align: details.user_header.alignment(),
+            payload_elem_size: details.payload.size(),
+            payload_align: details.payload.alignment(),
+        }
+    }
+}
+
+/// Validates `iceoryx2 0.11.0`'s `MessageTypeDetails::chunk_layout(number_of_elements)` formula
+/// using checked arithmetic and `core::alloc::Layout::from_size_align` before any upstream
+/// `Layout::from_size_align_unchecked` call can execute.
+fn validate_chunk_layout(
+    spec: &ChunkLayoutSpec,
+    number_of_elements: usize,
+) -> Result<Layout, TransportError> {
+    if !spec.header_align.is_power_of_two()
+        || !spec.user_header_align.is_power_of_two()
+        || !spec.payload_align.is_power_of_two()
+    {
+        return Err(TransportError::InvalidConfig(
+            "chunk layout alignments must be non-zero powers of two",
+        ));
+    }
+
+    // Mirrors `MessageTypeDetails::all_headers_len`:
+    //   align(align(header.size, user_header.alignment) + user_header.size, payload.alignment)
+    let header_aligned = checked_align_up(spec.header_size, spec.user_header_align).ok_or(
+        TransportError::InvalidConfig("chunk header alignment calculation overflows usize"),
+    )?;
+    let headers_unaligned =
+        header_aligned
+            .checked_add(spec.user_header_size)
+            .ok_or(TransportError::InvalidConfig(
+                "chunk header size calculation overflows usize",
+            ))?;
+    let all_headers_len = checked_align_up(headers_unaligned, spec.payload_align).ok_or(
+        TransportError::InvalidConfig("chunk combined headers alignment overflows usize"),
+    )?;
+
+    // Mirrors `MessageTypeDetails::chunk_layout`:
+    //   align(all_headers_len + align(payload.size, payload.alignment) * number_of_elements, max_alignment)
+    let aligned_payload_elem = checked_align_up(spec.payload_elem_size, spec.payload_align).ok_or(
+        TransportError::InvalidConfig("chunk payload element alignment overflows usize"),
+    )?;
+    let payload_bytes = aligned_payload_elem.checked_mul(number_of_elements).ok_or(
+        TransportError::InvalidConfig("chunk payload byte size overflows usize"),
+    )?;
+    let unaligned_chunk_size =
+        all_headers_len
+            .checked_add(payload_bytes)
+            .ok_or(TransportError::InvalidConfig(
+                "chunk total byte size overflows usize",
+            ))?;
+
+    let max_alignment = spec
+        .header_align
+        .max(spec.user_header_align)
+        .max(spec.payload_align);
+    let total_chunk_size = checked_align_up(unaligned_chunk_size, max_alignment).ok_or(
+        TransportError::InvalidConfig("chunk final alignment rounding overflows usize"),
+    )?;
+
+    if total_chunk_size == 0
+        || total_chunk_size > MAX_LAYOUT_SIZE
+        || max_alignment > MAX_LAYOUT_SIZE
+    {
+        return Err(TransportError::InvalidConfig(
+            "chunk layout exceeds maximum valid Rust Layout bounds",
+        ));
+    }
+
+    Layout::from_size_align(total_chunk_size, max_alignment).map_err(|_| {
+        TransportError::InvalidConfig("chunk layout violates core::alloc::Layout invariants")
+    })
+}
+
+/// Validates `iceoryx2 0.11.0`'s static data segment sizing and `Layout::from_size_align_unchecked`
+/// preconditions in `DataSegment::create_static_segment` and `SharedMemory::create`.
+fn validate_static_segment_layout(
+    chunk_layout: Layout,
+    max_subscribers: usize,
+    subscriber_max_buffer_size: usize,
+    subscriber_max_borrowed_samples: usize,
+    history_size: usize,
+    max_loaned_samples: usize,
+) -> Result<usize, TransportError> {
+    // Mirrors `StaticConfig::required_amount_of_samples_per_data_segment`.
+    let per_subscriber = subscriber_max_buffer_size
+        .checked_add(subscriber_max_borrowed_samples)
+        .ok_or(TransportError::InvalidConfig(
+            "static data segment sample count overflows usize",
+        ))?;
+    let subscriber_samples =
+        max_subscribers
+            .checked_mul(per_subscriber)
+            .ok_or(TransportError::InvalidConfig(
+                "static data segment sample count overflows usize",
+            ))?;
+    let number_of_samples = subscriber_samples
+        .checked_add(history_size)
+        .and_then(|n| n.checked_add(max_loaned_samples))
+        .ok_or(TransportError::InvalidConfig(
+            "static data segment sample count overflows usize",
+        ))?;
+
+    if number_of_samples == 0 || number_of_samples > MAX_POOL_BUCKETS {
+        return Err(TransportError::InvalidConfig(
+            "static data segment sample count exceeds iceoryx2 pool allocator capacity",
+        ));
+    }
+
+    // Mirrors `DataSegment::create_static_segment`:
+    //   size = chunk_layout.size() * number_of_chunks + chunk_layout.align() - 1
+    let chunks_bytes =
+        chunk_layout
+            .size()
+            .checked_mul(number_of_samples)
+            .ok_or(TransportError::InvalidConfig(
+                "static data segment size overflows usize",
+            ))?;
+    let align_slack = chunk_layout.align().saturating_sub(1);
+    let segment_payload_size =
+        chunks_bytes
+            .checked_add(align_slack)
+            .ok_or(TransportError::InvalidConfig(
+                "static data segment size overflows usize",
+            ))?;
+
+    // Mirrors `iceoryx2_cal::shared_memory::common::Builder::initialize`:
+    //   Layout::from_size_align_unchecked(self.size, 1)
+    if segment_payload_size == 0
+        || segment_payload_size > MAX_LAYOUT_SIZE
+        || Layout::from_size_align(segment_payload_size, 1).is_err()
+    {
+        return Err(TransportError::InvalidConfig(
+            "static data segment size exceeds maximum valid Rust Layout bounds",
+        ));
+    }
+
+    // Mirrors `PoolAllocator::management_size` and `PosixSharedMemory::create_impl`.
+    let buckets = segment_payload_size / chunk_layout.size();
+    if buckets > MAX_POOL_BUCKETS {
+        return Err(TransportError::InvalidConfig(
+            "static data segment bucket count exceeds iceoryx2 pool allocator capacity",
+        ));
+    }
+    let index_set_bytes = buckets
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(core::mem::size_of::<u32>()))
+        .and_then(|n| n.checked_add(core::mem::align_of::<u32>().saturating_sub(1)))
+        .ok_or(TransportError::InvalidConfig(
+            "static data segment management size overflows usize",
+        ))?;
+    let refcount_bytes = buckets
+        .checked_mul(core::mem::size_of::<u64>())
+        .and_then(|n| n.checked_add(core::mem::align_of::<u64>().saturating_sub(1)))
+        .ok_or(TransportError::InvalidConfig(
+            "static data segment management size overflows usize",
+        ))?;
+    let total_shm_bytes = segment_payload_size
+        .checked_add(index_set_bytes)
+        .and_then(|n| n.checked_add(refcount_bytes))
+        .and_then(|n| n.checked_add(STORAGE_HEADER_HEADROOM))
+        .ok_or(TransportError::InvalidConfig(
+            "static data segment total size overflows usize",
+        ))?;
+
+    if total_shm_bytes > MAX_LAYOUT_SIZE || Layout::from_size_align(total_shm_bytes, 1).is_err() {
+        return Err(TransportError::InvalidConfig(
+            "static data segment total size exceeds maximum valid Rust Layout bounds",
+        ));
+    }
+
+    Ok(segment_payload_size)
+}
+
+/// Validates the effective static configuration returned by an opened/created iceoryx2 service
+/// prior to publisher creation (an existing service may enforce a larger alignment or deeper
+/// buffers than the caller requested).
+fn validate_effective_publisher_layout(
+    static_config: &PublishSubscribeStaticConfig,
+    max_frame_bytes: usize,
+    max_loaned_samples: usize,
+) -> Result<Layout, TransportError> {
+    let effective_spec =
+        ChunkLayoutSpec::from_message_type_details(static_config.message_type_details());
+    let chunk_layout = validate_chunk_layout(&effective_spec, max_frame_bytes)?;
+    let _ = validate_static_segment_layout(
+        chunk_layout,
+        static_config.max_subscribers(),
+        static_config.subscriber_max_buffer_size(),
+        static_config.subscriber_max_borrowed_samples(),
+        static_config.history_size(),
+        max_loaned_samples,
+    )?;
+    Ok(chunk_layout)
+}
 
 /// Static per-route byte-region bounds enforced on both transmit and receive paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +298,8 @@ impl RouteLimits {
         self.max_metadata_len.checked_add(self.max_payload_len)
     }
 
-    /// Validates that route limits are well-formed and fit wire header bounds.
+    /// Validates that route limits are well-formed, fit wire header bounds, and produce a valid
+    /// checked `iceoryx2` chunk layout.
     pub fn validate(&self) -> Result<usize, TransportError> {
         if !self.payload_alignment.is_power_of_two() {
             return Err(TransportError::InvalidConfig(
@@ -59,6 +316,10 @@ impl RouteLimits {
                 "max_metadata_len + max_payload_len must be at least 1 byte",
             ));
         }
+        let _ = validate_chunk_layout(
+            &ChunkLayoutSpec::for_requested(self.payload_alignment),
+            max_bytes,
+        )?;
         Ok(max_bytes)
     }
 }
@@ -198,7 +459,20 @@ impl<'a> ShmServiceConfig<'a> {
                 "subscriber_max_borrowed_samples must be at least 1",
             ));
         }
-        self.limits.validate()
+        let max_frame_bytes = self.limits.validate()?;
+        let chunk_layout = validate_chunk_layout(
+            &ChunkLayoutSpec::for_requested(self.limits.payload_alignment),
+            max_frame_bytes,
+        )?;
+        let _ = validate_static_segment_layout(
+            chunk_layout,
+            self.max_subscribers,
+            self.subscriber_max_buffer_size,
+            self.subscriber_max_borrowed_samples,
+            0,
+            self.max_loaned_samples,
+        )?;
+        Ok(max_frame_bytes)
     }
 }
 
@@ -239,6 +513,12 @@ fn open_service(
         .enable_safe_overflow(config.enable_safe_overflow)
         .open_or_create()
         .map_err(|_| TransportError::ServiceOpenOrCreateFailed)?;
+
+    // Check the effective opened-service message layout before any port creation, since an
+    // existing service may enforce a larger alignment than the caller requested.
+    let effective_spec =
+        ChunkLayoutSpec::from_message_type_details(service.static_config().message_type_details());
+    let _ = validate_chunk_layout(&effective_spec, max_frame_bytes)?;
 
     Ok((node, service, max_frame_bytes))
 }
@@ -383,6 +663,15 @@ impl Iceoryx2ShmPublisher {
     /// Opens or creates the configured iceoryx2 IPC service and creates a static-segment publisher.
     pub fn open_or_create(config: &ShmServiceConfig<'_>) -> Result<Self, TransportError> {
         let (node, service, max_frame_bytes) = open_service(config)?;
+        // Re-validate the effective chunk and static data segment layout against the opened
+        // service's static config before calling `publisher_builder().create()`, which invokes
+        // `MessageTypeDetails::chunk_layout` (`Layout::from_size_align_unchecked`) and static
+        // shared-memory sizing inside `iceoryx2 0.11.0`.
+        let _ = validate_effective_publisher_layout(
+            service.static_config(),
+            max_frame_bytes,
+            config.max_loaned_samples,
+        )?;
         let publisher = service
             .publisher_builder()
             .initial_max_slice_len(max_frame_bytes)
@@ -638,24 +927,398 @@ mod tests {
     use std::format;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    const TOP_BIT_ALIGN: usize = 1usize << (usize::BITS - 1);
+    const HALF_USIZE_ALIGN: usize = 1usize << (usize::BITS - 2);
+    const QUARTER_USIZE_ALIGN: usize = 1usize << (usize::BITS - 3);
+
+    fn temp_root(label: &str) -> std::string::String {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("/tmp/up-iox2-{label}-{}-{nanos}", std::process::id())
+    }
+
     #[test]
     fn route_limits_validation_rejects_bad_configs() {
+        let zero_align = RouteLimits {
+            max_metadata_len: 32,
+            max_payload_len: 96,
+            payload_alignment: 0,
+        };
+        assert!(matches!(
+            zero_align.validate(),
+            Err(TransportError::InvalidConfig(_))
+        ));
+
         let bad_align = RouteLimits {
             max_metadata_len: 32,
             max_payload_len: 96,
             payload_alignment: 3,
         };
-        assert!(bad_align.validate().is_err());
+        assert!(matches!(
+            bad_align.validate(),
+            Err(TransportError::InvalidConfig(_))
+        ));
 
         let zero_total = RouteLimits {
             max_metadata_len: 0,
             max_payload_len: 0,
             payload_alignment: 8,
         };
-        assert!(zero_total.validate().is_err());
+        assert!(matches!(
+            zero_total.validate(),
+            Err(TransportError::InvalidConfig(_))
+        ));
 
         let empty_name = ShmServiceConfig::new("", 32, 96);
-        assert!(empty_name.validate().is_err());
+        assert!(matches!(
+            empty_name.validate(),
+            Err(TransportError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn overflowing_requested_alignments_and_payload_limits_are_rejected_live() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(HALF_USIZE_ALIGN, 1usize << 62);
+            assert_eq!(TOP_BIT_ALIGN, 1usize << 63);
+            assert_eq!(QUARTER_USIZE_ALIGN, 1usize << 61);
+        }
+
+        let root = temp_root("reject-req");
+
+        // AST-14 P0 reproducer: payload_alignment = 1usize << 62 with 1-byte max payload rounds
+        // headers + 1 byte to 2^62 each, summing to 2^63 > isize::MAX.
+        let cfg_half = ShmServiceConfig::new("uprotocol/v1/reject/half", 0, 1)
+            .with_root_path(&root)
+            .with_payload_alignment(HALF_USIZE_ALIGN);
+        assert!(matches!(
+            cfg_half.limits.validate(),
+            Err(TransportError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            cfg_half.validate(),
+            Err(TransportError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            Iceoryx2ShmPublisher::open_or_create(&cfg_half),
+            Err(TransportError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            Iceoryx2ShmSubscriber::open_or_create(&cfg_half),
+            Err(TransportError::InvalidConfig(_))
+        ));
+
+        // Top-bit alignment (1usize << 63 on 64-bit) overflows chunk layout and violates Layout.
+        let cfg_top = ShmServiceConfig::new("uprotocol/v1/reject/top", 0, 1)
+            .with_root_path(&root)
+            .with_payload_alignment(TOP_BIT_ALIGN);
+        assert!(matches!(
+            cfg_top.limits.validate(),
+            Err(TransportError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            Iceoryx2ShmPublisher::open_or_create(&cfg_top),
+            Err(TransportError::InvalidConfig(_))
+        ));
+
+        // 1usize << 61 with 1 byte yields a 2^62 single chunk, which fits Layout alone, yet
+        // multiplying by the preallocated static segment sample count (>= 3) exceeds isize::MAX.
+        let cfg_quarter = ShmServiceConfig::new("uprotocol/v1/reject/quarter", 0, 1)
+            .with_root_path(&root)
+            .with_payload_alignment(QUARTER_USIZE_ALIGN);
+        assert!(cfg_quarter.limits.validate().is_ok());
+        assert!(matches!(
+            cfg_quarter.validate(),
+            Err(TransportError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            Iceoryx2ShmPublisher::open_or_create(&cfg_quarter),
+            Err(TransportError::InvalidConfig(_))
+        ));
+
+        // Zero and non-power-of-two alignments rejected live before node/service/publisher creation.
+        for bad_align in [0usize, 3, 6, 12, usize::MAX] {
+            let cfg_bad = ShmServiceConfig::new("uprotocol/v1/reject/nonpow2", 0, 16)
+                .with_root_path(&root)
+                .with_payload_alignment(bad_align);
+            assert!(matches!(
+                Iceoryx2ShmPublisher::open_or_create(&cfg_bad),
+                Err(TransportError::InvalidConfig(_))
+            ));
+        }
+
+        // max_payload_len near isize::MAX rejected cleanly.
+        for huge_payload in [
+            MAX_LAYOUT_SIZE,
+            MAX_LAYOUT_SIZE.saturating_sub(64),
+            usize::MAX,
+        ] {
+            let cfg_huge =
+                ShmServiceConfig::new("uprotocol/v1/reject/huge-payload", 0, huge_payload)
+                    .with_root_path(&root);
+            assert!(matches!(
+                cfg_huge.limits.validate(),
+                Err(TransportError::InvalidConfig(_))
+            ));
+            assert!(matches!(
+                Iceoryx2ShmPublisher::open_or_create(&cfg_huge),
+                Err(TransportError::InvalidConfig(_))
+            ));
+        }
+
+        // u32::MAX payload with large power-of-two alignment passes u32 check, caught by chunk layout.
+        #[cfg(target_pointer_width = "64")]
+        {
+            let max_u32 = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
+            let cfg_u32_huge = ShmServiceConfig::new("uprotocol/v1/reject/u32-align", 0, max_u32)
+                .with_root_path(&root)
+                .with_payload_alignment(1usize << 31);
+            assert!(cfg_u32_huge.limits.max_frame_bytes_checked().is_some());
+            assert!(matches!(
+                cfg_u32_huge.limits.validate(),
+                Err(TransportError::InvalidConfig(_))
+            ));
+            assert!(matches!(
+                Iceoryx2ShmPublisher::open_or_create(&cfg_u32_huge),
+                Err(TransportError::InvalidConfig(_))
+            ));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn effective_chunk_and_segment_layout_helpers_enforce_bounds() -> Result<(), TransportError> {
+        // Valid default 8-byte aligned 128-byte frame matches exact iceoryx2 chunk_layout formula.
+        let valid_spec = ChunkLayoutSpec::for_requested(8);
+        let layout = validate_chunk_layout(&valid_spec, 128)?;
+        let expected_headers = checked_align_up(
+            checked_align_up(valid_spec.header_size, valid_spec.user_header_align)
+                .ok_or(TransportError::LengthOverflow)?
+                .checked_add(valid_spec.user_header_size)
+                .ok_or(TransportError::LengthOverflow)?,
+            valid_spec.payload_align,
+        )
+        .ok_or(TransportError::LengthOverflow)?;
+        let expected_size = expected_headers
+            .checked_add(8usize.saturating_mul(128))
+            .ok_or(TransportError::LengthOverflow)?;
+        let expected_align = valid_spec
+            .header_align
+            .max(valid_spec.user_header_align)
+            .max(8);
+        assert_eq!(layout.align(), expected_align);
+        assert_eq!(
+            layout.size(),
+            checked_align_up(expected_size, expected_align)
+                .ok_or(TransportError::LengthOverflow)?
+        );
+
+        // Near-isize::MAX element count fails even at alignment 1.
+        let align1_spec = ChunkLayoutSpec::for_requested(1);
+        assert!(matches!(
+            validate_chunk_layout(&align1_spec, MAX_LAYOUT_SIZE),
+            Err(TransportError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            validate_chunk_layout(&align1_spec, MAX_LAYOUT_SIZE.saturating_sub(16)),
+            Err(TransportError::InvalidConfig(_))
+        ));
+
+        // Synthetic effective service specs with oversized or invalid alignments are rejected.
+        let oversized_payload_align = ChunkLayoutSpec {
+            payload_align: HALF_USIZE_ALIGN,
+            ..valid_spec
+        };
+        assert!(matches!(
+            validate_chunk_layout(&oversized_payload_align, 1),
+            Err(TransportError::InvalidConfig(_))
+        ));
+
+        let oversized_user_hdr_align = ChunkLayoutSpec {
+            user_header_align: HALF_USIZE_ALIGN,
+            ..valid_spec
+        };
+        assert!(matches!(
+            validate_chunk_layout(&oversized_user_hdr_align, 1),
+            Err(TransportError::InvalidConfig(_))
+        ));
+
+        let top_bit_zero_elems = ChunkLayoutSpec {
+            payload_align: TOP_BIT_ALIGN,
+            ..valid_spec
+        };
+        assert!(matches!(
+            validate_chunk_layout(&top_bit_zero_elems, 0),
+            Err(TransportError::InvalidConfig(_))
+        ));
+
+        for bad_spec in [
+            ChunkLayoutSpec {
+                header_align: 0,
+                ..valid_spec
+            },
+            ChunkLayoutSpec {
+                user_header_align: 3,
+                ..valid_spec
+            },
+            ChunkLayoutSpec {
+                payload_align: 0,
+                ..valid_spec
+            },
+            ChunkLayoutSpec {
+                header_size: 0,
+                user_header_size: 0,
+                payload_elem_size: 0,
+                ..valid_spec
+            },
+        ] {
+            assert!(matches!(
+                validate_chunk_layout(&bad_spec, 1),
+                Err(TransportError::InvalidConfig(_))
+            ));
+        }
+
+        // Static segment validation catches sample count overflow, bucket cap, and total byte overflow.
+        assert!(validate_static_segment_layout(layout, 8, 16, 4, 0, 4).is_ok());
+        assert!(matches!(
+            validate_static_segment_layout(layout, usize::MAX, 16, 4, 0, 4),
+            Err(TransportError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            validate_static_segment_layout(layout, 1, MAX_POOL_BUCKETS, 1, 0, 1),
+            Err(TransportError::InvalidConfig(_))
+        ));
+
+        let quarter_chunk =
+            validate_chunk_layout(&ChunkLayoutSpec::for_requested(QUARTER_USIZE_ALIGN), 1)?;
+        assert!(matches!(
+            validate_static_segment_layout(quarter_chunk, 1, 1, 1, 0, 1),
+            Err(TransportError::InvalidConfig(_))
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn existing_service_with_oversized_alignment_is_rejected_before_publisher_create(
+    ) -> Result<(), TransportError> {
+        let root = temp_root("existing-eff-align");
+
+        let result = (|| -> Result<(), TransportError> {
+            let mut iox_config = Config::default();
+            let root_path =
+                Path::new(root.as_bytes()).map_err(|_| TransportError::InvalidRootPath)?;
+            iox_config.global.set_root_path(&root_path);
+            let raw_node = NodeBuilder::new()
+                .config(&iox_config)
+                .signal_handling_mode(SignalHandlingMode::Disabled)
+                .create::<ipc::Service>()
+                .map_err(|_| TransportError::NodeCreateFailed)?;
+
+            // Case 1: Pre-existing service specifies payload_alignment = 1usize << 62 while the
+            // caller opens it with a normal, valid 8-byte alignment request.
+            let svc_half_name = "uprotocol/v1/unit/existing_half_align";
+            let raw_half_name =
+                ServiceName::new(svc_half_name).map_err(|_| TransportError::InvalidServiceName)?;
+            let raw_half_align = Alignment::new(HALF_USIZE_ALIGN)
+                .ok_or(TransportError::InvalidConfig("alignment setup failed"))?;
+            let _existing_half_service = raw_node
+                .service_builder(&raw_half_name)
+                .publish_subscribe::<[u8]>()
+                .user_header::<UProtocolShmHeader>()
+                .payload_alignment(raw_half_align)
+                .max_publishers(4)
+                .max_subscribers(8)
+                .subscriber_max_buffer_size(16)
+                .subscriber_max_borrowed_samples(4)
+                .enable_safe_overflow(false)
+                .create()
+                .map_err(|_| TransportError::ServiceOpenOrCreateFailed)?;
+
+            let caller_half_cfg = ShmServiceConfig::new(svc_half_name, 0, 1).with_root_path(&root);
+            assert!(caller_half_cfg.validate().is_ok());
+            assert!(matches!(
+                Iceoryx2ShmPublisher::open_or_create(&caller_half_cfg),
+                Err(TransportError::InvalidConfig(_))
+            ));
+            assert!(matches!(
+                Iceoryx2ShmSubscriber::open_or_create(&caller_half_cfg),
+                Err(TransportError::InvalidConfig(_))
+            ));
+
+            // Case 2: Pre-existing service specifies payload_alignment = 1usize << 61. Single-chunk
+            // layout for 1 byte is 2^62 (valid alone), so publisher creation MUST still reject it
+            // via the effective static segment layout check before `publisher_builder().create()`.
+            let svc_quarter_name = "uprotocol/v1/unit/existing_quarter_align";
+            let raw_quarter_name = ServiceName::new(svc_quarter_name)
+                .map_err(|_| TransportError::InvalidServiceName)?;
+            let raw_quarter_align = Alignment::new(QUARTER_USIZE_ALIGN)
+                .ok_or(TransportError::InvalidConfig("alignment setup failed"))?;
+            let _existing_quarter_service = raw_node
+                .service_builder(&raw_quarter_name)
+                .publish_subscribe::<[u8]>()
+                .user_header::<UProtocolShmHeader>()
+                .payload_alignment(raw_quarter_align)
+                .max_publishers(4)
+                .max_subscribers(8)
+                .subscriber_max_buffer_size(16)
+                .subscriber_max_borrowed_samples(4)
+                .enable_safe_overflow(false)
+                .create()
+                .map_err(|_| TransportError::ServiceOpenOrCreateFailed)?;
+
+            let caller_quarter_cfg =
+                ShmServiceConfig::new(svc_quarter_name, 0, 1).with_root_path(&root);
+            assert!(caller_quarter_cfg.validate().is_ok());
+            // Single-chunk layout (2^62) passes `open_service`, so rejection MUST come from
+            // `validate_effective_publisher_layout` checking the effective static segment size.
+            assert!(open_service(&caller_quarter_cfg).is_ok());
+            assert!(matches!(
+                Iceoryx2ShmPublisher::open_or_create(&caller_quarter_cfg),
+                Err(TransportError::InvalidConfig(_))
+            ));
+
+            // Case 3: Pre-existing service specifies a larger but valid 64-byte alignment while the
+            // caller requests default 8-byte alignment; publisher and subscriber succeed cleanly.
+            let svc_valid_name = "uprotocol/v1/unit/existing_align64";
+            let raw_valid_name =
+                ServiceName::new(svc_valid_name).map_err(|_| TransportError::InvalidServiceName)?;
+            let raw_valid_align = Alignment::new(64)
+                .ok_or(TransportError::InvalidConfig("alignment setup failed"))?;
+            let _existing_valid_service = raw_node
+                .service_builder(&raw_valid_name)
+                .publish_subscribe::<[u8]>()
+                .user_header::<UProtocolShmHeader>()
+                .payload_alignment(raw_valid_align)
+                .max_publishers(4)
+                .max_subscribers(8)
+                .subscriber_max_buffer_size(16)
+                .subscriber_max_borrowed_samples(4)
+                .enable_safe_overflow(false)
+                .create()
+                .map_err(|_| TransportError::ServiceOpenOrCreateFailed)?;
+
+            let caller_valid_cfg =
+                ShmServiceConfig::new(svc_valid_name, 16, 32).with_root_path(&root);
+            let sub = Iceoryx2ShmSubscriber::open_or_create(&caller_valid_cfg)?;
+            let mut pub_port = Iceoryx2ShmPublisher::open_or_create(&caller_valid_cfg)?;
+            pub_port.update_connections()?;
+            sub.update_connections()?;
+            let receipt = pub_port.publish(0x0010, b"meta", b"payload")?;
+            assert_eq!(receipt.delivered_subscribers, 1);
+            let sample = sub.receive()?.ok_or(TransportError::ReceiveFailed)?;
+            assert_eq!(sample.metadata(), b"meta");
+            assert_eq!(sample.payload(), b"payload");
+
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&root);
+        result
     }
 
     #[test]
