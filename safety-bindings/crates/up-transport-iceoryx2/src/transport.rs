@@ -1203,54 +1203,65 @@ where
                 .ok_or(UStatusCode::RESOURCE_EXHAUSTED)?;
             let slot_u32 = u32::try_from(slot_idx).map_err(|_| UStatusCode::OUT_OF_RANGE)?;
 
-            let mut sample = self
-                .publisher
-                .loan_slice(total_len)
-                .map_err(map_loan_error)?;
-
-            let region_len = sample.payload().len();
-            let region_base = sample.payload().as_ptr().addr();
-            let aligned_ok = region_len >= total_len
-                && payload_offset.is_multiple_of(alignment)
-                && region_base != 0
-                && region_base.checked_add(total_len).is_some()
-                && region_base
-                    .checked_add(payload_offset)
-                    .is_some_and(|addr| addr != 0 && addr.is_multiple_of(alignment));
-            if !aligned_ok {
-                return Err(UStatusCode::INTERNAL);
-            }
-
-            let meta_src = match encoded_meta {
-                Some(raw) => raw,
-                None => self
-                    .meta_scratch
-                    .get(..meta_len)
-                    .ok_or(UStatusCode::INTERNAL)?,
-            };
-            if let Some(dst) = sample.payload_mut().get_mut(..meta_len) {
-                dst.copy_from_slice(meta_src);
-            } else {
-                return Err(UStatusCode::INTERNAL);
-            }
-
-            self.next_seq = next_seq_after;
             let generation = self.next_loan_gen;
-            self.next_loan_gen = self.next_loan_gen.wrapping_add(1);
+            // Wrap the loaned `SampleMut` in `PendingTxLoan` BEFORE validating or writing any
+            // metadata/header/payload bytes so every subsequent error path drops through
+            // `PendingTxLoan::drop` and volatile-scrubs the entire slot and 40-byte header.
+            let mut pending = PendingTxLoan {
+                sample: Some(
+                    self.publisher
+                        .loan_slice(total_len)
+                        .map_err(map_loan_error)?,
+                ),
+                route,
+                generation,
+                metadata_len: meta_len,
+                payload_offset,
+                payload_cap,
+                payload_present,
+                alignment,
+                sizing: setup.sizing(),
+            };
 
-            if let Some(entry) = self.loans.get_mut(slot_idx) {
-                *entry = Some(PendingTxLoan {
-                    sample: Some(sample),
-                    route,
-                    generation,
-                    metadata_len: meta_len,
-                    payload_offset,
-                    payload_cap,
-                    payload_present,
-                    alignment,
-                    sizing: setup.sizing(),
-                });
+            {
+                let Some(sample) = pending.sample.as_mut() else {
+                    return Err(UStatusCode::INTERNAL);
+                };
+                let region_len = sample.payload().len();
+                let region_base = sample.payload().as_ptr().addr();
+                let aligned_ok = region_len >= total_len
+                    && payload_offset.is_multiple_of(alignment)
+                    && region_base != 0
+                    && region_base.checked_add(total_len).is_some()
+                    && region_base
+                        .checked_add(payload_offset)
+                        .is_some_and(|addr| addr != 0 && addr.is_multiple_of(alignment));
+                if !aligned_ok {
+                    return Err(UStatusCode::INTERNAL);
+                }
+
+                let meta_src = match encoded_meta {
+                    Some(raw) => raw,
+                    None => self
+                        .meta_scratch
+                        .get(..meta_len)
+                        .ok_or(UStatusCode::INTERNAL)?,
+                };
+                let Some(dst) = sample.payload_mut().get_mut(..meta_len) else {
+                    return Err(UStatusCode::INTERNAL);
+                };
+                dst.copy_from_slice(meta_src);
             }
+
+            let Some(entry) = self.loans.get_mut(slot_idx) else {
+                return Err(UStatusCode::INTERNAL);
+            };
+            if entry.is_some() {
+                return Err(UStatusCode::INTERNAL);
+            }
+            *entry = Some(pending);
+            self.next_seq = next_seq_after;
+            self.next_loan_gen = generation.wrapping_add(1);
 
             Ok(TxReservation::issue(
                 self.origin,
@@ -1391,14 +1402,19 @@ struct DrainWindow {
 }
 
 struct LiveRxLoan<const MAX_META: usize, const TOKEN_CAP: usize, const TRACE_CAP: usize> {
-    sample: Sample<ipc::Service, [u8], UProtocolShmHeader>,
+    // Keeps the `iceoryx2` borrowed SHM chunk mapped and pinned until release or subscriber drop.
+    // Neither `Rx::copy_payload_into` nor `Rx::payload` calls `Sample::payload()`,
+    // `Sample::header()`, or `Sample::user_header()` after `Rx::poll` validation.
+    _sample: Sample<ipc::Service, [u8], UProtocolShmHeader>,
     generation: u64,
     access_class: LoanAccessClass,
     meta: FrameMeta<TOKEN_CAP, TRACE_CAP>,
     raw_meta: [u8; MAX_META],
     raw_meta_len: usize,
-    payload_base: usize,
-    payload_offset: usize,
+    // Poll-validated raw payload base pointer (`region.as_ptr().add(payload_offset)` when
+    // `payload_present`, null otherwise). Valid for reads of `payload_len <= payload_extent`
+    // bytes while `_sample` remains live.
+    payload_ptr: *const u8,
     payload_len: usize,
     initialized_len: u32,
     payload_extent: u32,
@@ -1412,18 +1428,27 @@ impl<const MAX_META: usize, const TOKEN_CAP: usize, const TRACE_CAP: usize> Drop
     fn drop(&mut self) {
         self.meta.clear();
         self.raw_meta.fill(0);
+        self.payload_ptr = core::ptr::null();
     }
 }
 
 /// Single-worker (`!Send`, `!Sync`) shared-memory subscriber backed by `iceoryx2 = "=0.11.0"`
 /// implementing [`up_core::Rx`].
 ///
-/// Enforces all ordered `v0` [`UProtocolShmHeader`] Checks 0..7, checks actual runtime payload
-/// pointer alignment, preserves original wire-encoded metadata bytes per live lease, enforces a
-/// monotonic non-resetting [`DrainProfile::BoundedCount`] budget per [`DrainMark`], refuses direct
-/// `&[u8]` payload borrows on [`LoanAccessClass::SourceAccess`] routes, performs volatile
-/// byte-by-byte copy-out in [`Rx::copy_payload_into`], and honestly reports
+/// Enforces all ordered `v0` [`UProtocolShmHeader`] Checks 0..7 over a volatile 40-byte header
+/// snapshot, checks actual runtime payload pointer alignment, preserves original wire-encoded
+/// metadata bytes per live lease, enforces a monotonic non-resetting
+/// [`DrainProfile::BoundedCount`] budget per [`DrainMark`], refuses direct `&[u8]` payload
+/// borrows on [`LoanAccessClass::SourceAccess`] routes, performs slice-free volatile byte-by-byte
+/// copy-out from the poll-validated raw pointer in [`Rx::copy_payload_into`], drains up to
+/// `max_publishers * buffer_size` unread frames on [`Rx::retire_rx`] (stopping on `Ok(None)` or
+/// borrow-limit saturation when live leases remain held), and honestly reports
 /// [`ReleaseOutcome::SharedRelinquished`] on [`Rx::release`].
+///
+/// Residual upstream `iceoryx2 0.11.0` observation boundary: inside [`Rx::poll`], stock
+/// `Sample` keeps `chunk` `pub(crate)` and still forms one transient `&[u8]`, one
+/// `&UProtocolShmHeader`, and one `&Header` per arrival; concurrent-writer (`SourceAccess`)
+/// soundness against a maliciously mutating writer during `poll` remains an explicit AoU boundary.
 pub struct Iceoryx2ShmSubscriber<
     const SLOTS: usize,
     const MAX_META: usize,
@@ -1439,6 +1464,7 @@ pub struct Iceoryx2ShmSubscriber<
     codec: C,
     origin: TransportOrigin,
     limits: RouteLimits,
+    max_publishers: usize,
     active_route: Option<RouteBinding>,
     route_gen: u32,
     issued_drain_epoch: Cell<u64>,
@@ -1494,6 +1520,7 @@ impl<
         }
 
         let (node, service, _max_frame_bytes) = open_service(config)?;
+        let max_publishers = service.static_config().max_publishers().max(1);
         let subscriber = service
             .subscriber_builder()
             .buffer_size(config.subscriber_max_buffer_size)
@@ -1508,6 +1535,7 @@ impl<
             codec,
             origin,
             limits: config.limits,
+            max_publishers,
             active_route: None,
             route_gen: 0,
             issued_drain_epoch: Cell::new(0),
@@ -1687,8 +1715,22 @@ where
                 self.route_gen = self.route_gen.saturating_add(1);
                 self.min_live_drain_mark = self.issued_drain_epoch.get().saturating_add(1);
                 self.drain_windows = [None; DRAIN_TRACK_CAP];
-                // Discard queued unread frames without mutating shared memory.
-                let drain_cap = self.subscriber.buffer_size();
+                // Discard queued unread frames across all connected publisher queues without
+                // mutating shared memory. `iceoryx2 0.11.0` keeps one receive queue of depth
+                // `buffer_size()` per publisher connection (up to `max_publishers`), so bound the
+                // drain loop by `max_publishers * buffer_size()` while exiting as soon as
+                // `receive()` returns `Ok(None)`.
+                //
+                // Borrow-limited case: if caller-held `RxLease` tokens saturate a publisher
+                // connection's `subscriber_max_borrowed_samples`, upstream `Subscriber::receive()`
+                // skips borrow-limited connections and returns `Err(ReceiveError::ExceedsMaxBorrows)`
+                // once every remaining non-empty connection is borrow-limited. Because `retire_rx`
+                // cannot revoke live caller-owned leases, any frames queued behind a borrow-limited
+                // connection remain queued until those leases are released.
+                let drain_cap = self
+                    .max_publishers
+                    .saturating_mul(self.subscriber.buffer_size())
+                    .max(self.subscriber.buffer_size());
                 let mut discarded = 0usize;
                 while discarded < drain_cap {
                     match self.subscriber.receive() {
@@ -1760,15 +1802,36 @@ where
             win.remaining = win.remaining.saturating_sub(1);
         }
 
-        // Check 0: header storage extent and 8-byte alignment.
-        let header_ref = sample.user_header();
-        let header_base = core::ptr::from_ref(header_ref).addr();
-        UProtocolShmHeader::validate_header_storage(header_base, crate::header::HEADER_SIZE)
-            .map_err(|_| UStatusCode::DATA_LOSS)?;
-        let header = *header_ref;
+        // Check 0: header storage extent and 8-byte alignment, followed by a single volatile
+        // 40-byte copy-out into a local 8-byte-aligned buffer so the compiler cannot re-fetch
+        // header fields from shared memory across validation and copy-out.
+        // Residual upstream `iceoryx2 0.11.0` boundary: `Sample::chunk` is `pub(crate)`, so
+        // `sample.user_header()` still forms one transient `&UProtocolShmHeader` per arrival.
+        #[repr(C, align(8))]
+        struct AlignedHeaderBuf([u8; crate::header::HEADER_SIZE]);
 
-        // Checks 1..6a: validate header fields and peer-supplied element count BEFORE calling
-        // `sample.payload()` to form a `&[u8]` slice.
+        let mut raw_header = AlignedHeaderBuf([0u8; crate::header::HEADER_SIZE]);
+        {
+            let header_ref = sample.user_header();
+            let header_ptr = core::ptr::from_ref(header_ref).cast::<u8>();
+            let header_base = header_ptr.addr();
+            UProtocolShmHeader::validate_header_storage(header_base, crate::header::HEADER_SIZE)
+                .map_err(|_| UStatusCode::DATA_LOSS)?;
+            // SAFETY: `header_ref` points to a live 40-byte `UProtocolShmHeader` (`HEADER_SIZE ==
+            // size_of::<UProtocolShmHeader>()`) in the mapped SHM chunk and `raw_header.0` is a
+            // uniquely borrowed local 40-byte buffer.
+            #[allow(unsafe_code)]
+            unsafe {
+                volatile_copy_out(header_ptr, &mut raw_header.0);
+            }
+        }
+        let header = UProtocolShmHeader::from_native_bytes(&raw_header.0)
+            .map_err(|_| UStatusCode::DATA_LOSS)?;
+
+        // Checks 1..6a: validate the snapshotted header fields and peer-supplied element count
+        // BEFORE calling `sample.payload()`.
+        // Residual upstream `iceoryx2 0.11.0` boundary: `sample.header()` forms one transient
+        // `&Header` per arrival.
         let raw_elements = sample.header().number_of_elements();
         let (layout, slice_len) = header
             .validate_header_and_extent_raw(raw_elements, &self.limits)
@@ -1793,17 +1856,22 @@ where
             u32::try_from(layout.payload_len).map_err(|_| UStatusCode::DATA_LOSS)?;
         let payload_align = u32::try_from(layout.alignment).map_err(|_| UStatusCode::DATA_LOSS)?;
 
-        // Upstream `iceoryx2 0.11.0` observation boundary:
+        // Residual upstream `iceoryx2 0.11.0` observation boundary (poll only):
         // `Sample<ipc::Service, [u8], UProtocolShmHeader>` keeps `chunk` `pub(crate)` and
         // exposes no slice-free raw pointer method (`iceoryx2/src/sample.rs:116-124,186-188`).
-        // `sample.payload()` internally constructs `&[u8]` over the validated slice length before
-        // returning; we immediately verify the mapped base/offset alignment and copy metadata out
-        // via `volatile_copy_out` while refusing `Rx::payload` on `SourceAccess` routes.
-        let region = sample.payload();
-        if region.len() != slice_len || region.len() < layout.payload_end {
+        // This single scoped `sample.payload()` call forms one transient `&[u8]` per arrival to
+        // extract `(region_ptr, region_len)` and immediately drops the slice reference. Metadata
+        // is copied out via `volatile_copy_out`, and `LiveRxLoan` caches the validated raw
+        // payload base pointer + extent so neither `Rx::copy_payload_into` nor `Rx::payload` ever
+        // calls `sample.payload()`, `sample.header()`, or `sample.user_header()` again.
+        let (region_ptr, region_len) = {
+            let region = sample.payload();
+            (region.as_ptr(), region.len())
+        };
+        if region_len != slice_len || region_len < layout.payload_end {
             return Err(UStatusCode::DATA_LOSS);
         }
-        let region_base = region.as_ptr().addr();
+        let region_base = region_ptr.addr();
 
         // Checks 6b and 7: verify non-null base, no address overflow, and actual runtime pointer
         // alignment `(region_base + payload_offset) % layout.alignment == 0`.
@@ -1823,11 +1891,11 @@ where
         let dst_meta = raw_meta
             .get_mut(..layout.metadata_len)
             .ok_or(UStatusCode::DATA_LOSS)?;
-        // SAFETY: `layout.metadata_len <= layout.payload_end <= region.len()`, so `region.as_ptr()`
-        // is valid for `layout.metadata_len` contiguous byte reads.
+        // SAFETY: `layout.metadata_len <= layout.payload_end <= region_len`, so `region_ptr`
+        // is valid for `layout.metadata_len` contiguous byte reads while `sample` stays live.
         #[allow(unsafe_code)]
         unsafe {
-            volatile_copy_out(region.as_ptr(), dst_meta);
+            volatile_copy_out(region_ptr, dst_meta);
         }
 
         let mut attrs = UAttributes::<TOKEN_CAP, TRACE_CAP>::empty_raw();
@@ -1867,8 +1935,8 @@ where
             return Err(UStatusCode::DATA_LOSS);
         }
 
-        let (payload_base, payload_extent) = if payload_present {
-            let raw_extent = region.len().saturating_sub(layout.payload_offset);
+        let (payload_ptr, payload_base, payload_extent) = if payload_present {
+            let raw_extent = region_len.saturating_sub(layout.payload_offset);
             let Ok(extent_u32) = u32::try_from(raw_extent) else {
                 attrs.clear();
                 raw_meta.fill(0);
@@ -1879,9 +1947,20 @@ where
                 raw_meta.fill(0);
                 return Err(UStatusCode::DATA_LOSS);
             }
-            (payload_addr, extent_u32)
+            // SAFETY: `layout.payload_offset <= layout.payload_end <= region_len <= MAX_LAYOUT_SIZE`
+            // and `region_ptr` points to the live SHM byte region pinned by `sample`, so adding
+            // `layout.payload_offset` stays in-bounds (or one-past-the-end for an empty payload)
+            // with original read provenance intact.
+            #[allow(unsafe_code)]
+            let ptr = unsafe { region_ptr.add(layout.payload_offset) };
+            if ptr.is_null() || ptr.addr() != payload_addr {
+                attrs.clear();
+                raw_meta.fill(0);
+                return Err(UStatusCode::DATA_LOSS);
+            }
+            (ptr, payload_addr, extent_u32)
         } else {
-            (0usize, 0u32)
+            (core::ptr::null(), 0usize, 0u32)
         };
 
         let generation = self.next_loan_gen;
@@ -1908,24 +1987,28 @@ where
             }
         };
 
-        self.next_loan_gen = generation.wrapping_add(1);
-        if let Some(entry) = self.loans.get_mut(slot_idx) {
-            *entry = Some(LiveRxLoan {
-                sample,
-                generation,
-                access_class: setup.loan_access_class(),
-                meta: frame_meta,
-                raw_meta,
-                raw_meta_len: layout.metadata_len,
-                payload_base,
-                payload_offset: layout.payload_offset,
-                payload_len: layout.payload_len,
-                initialized_len,
-                payload_extent,
-                payload_align,
-                payload_present,
-            });
+        let loan = LiveRxLoan {
+            _sample: sample,
+            generation,
+            access_class: setup.loan_access_class(),
+            meta: frame_meta,
+            raw_meta,
+            raw_meta_len: layout.metadata_len,
+            payload_ptr,
+            payload_len: layout.payload_len,
+            initialized_len,
+            payload_extent,
+            payload_align,
+            payload_present,
+        };
+        let Some(entry) = self.loans.get_mut(slot_idx) else {
+            return Err(UStatusCode::INTERNAL);
+        };
+        if entry.is_some() {
+            return Err(UStatusCode::INTERNAL);
         }
+        *entry = Some(loan);
+        self.next_loan_gen = generation.wrapping_add(1);
 
         Ok(Some(RxLease::issue(self.origin, slot_u32, generation)))
     }
@@ -1946,7 +2029,7 @@ where
     fn lease_evidence(&self, lease: &RxLease) -> Result<LeaseEvidence, UStatusCode> {
         let loan = self.live_loan(lease)?;
         Ok(LeaseEvidence {
-            payload_base: loan.payload_base,
+            payload_base: loan.payload_ptr.addr(),
             payload_align: loan.payload_align,
             extent: loan.payload_extent,
             initialized_len: loan.initialized_len,
@@ -1963,15 +2046,21 @@ where
         if !loan.payload_present {
             return Ok(None);
         }
-        let end = loan
-            .payload_offset
-            .checked_add(loan.payload_len)
-            .ok_or(UStatusCode::INTERNAL)?;
-        loan.sample
-            .payload()
-            .get(loan.payload_offset..end)
-            .map(Some)
-            .ok_or(UStatusCode::INTERNAL)
+        let validated_extent =
+            usize::try_from(loan.payload_extent).map_err(|_| UStatusCode::INTERNAL)?;
+        if loan.payload_ptr.is_null()
+            || loan.payload_len > validated_extent
+            || loan.payload_len > MAX_LAYOUT_SIZE
+        {
+            return Err(UStatusCode::INTERNAL);
+        }
+        // SAFETY: `loan.access_class` is `LoanAccessClass::Held` (trusted/sealed route),
+        // `loan.payload_ptr` was validated in `poll` as non-null and aligned within the live SHM
+        // chunk pinned by `loan._sample` for at least `loan.payload_len <= validated_extent <=
+        // MAX_LAYOUT_SIZE` bytes, and `&self` keeps `loan._sample` alive for the returned slice.
+        #[allow(unsafe_code)]
+        let slice = unsafe { core::slice::from_raw_parts(loan.payload_ptr, loan.payload_len) };
+        Ok(Some(slice))
     }
 
     fn copy_payload_into(
@@ -1989,25 +2078,25 @@ where
         if loan.payload_len == 0 {
             return Ok(Some(0));
         }
-        let end = loan
-            .payload_offset
-            .checked_add(loan.payload_len)
-            .ok_or(UStatusCode::INTERNAL)?;
-        // Upstream `iceoryx2 0.11.0` exposes no slice-free raw pointer method on `Sample`;
-        // `sample.payload()` transiently constructs `&[u8]` inside `iceoryx2` before we obtain
-        // `as_ptr()` and copy out via byte-wise `core::ptr::read_volatile`.
-        let region = loan.sample.payload();
-        if end > region.len() {
+        let validated_extent =
+            usize::try_from(loan.payload_extent).map_err(|_| UStatusCode::INTERNAL)?;
+        if loan.payload_ptr.is_null()
+            || loan.payload_len > validated_extent
+            || loan.payload_len > MAX_LAYOUT_SIZE
+        {
             return Err(UStatusCode::INTERNAL);
         }
+        // Copy strictly from the poll-validated raw payload pointer via byte-wise
+        // `core::ptr::read_volatile` + `compiler_fence(Ordering::Acquire)`.
+        // Forms zero shared slices and never calls `Sample::payload()`, `Sample::header()`, or
+        // `Sample::user_header()`, so peer mutations to the chunk element count after `poll`
+        // cannot affect copy-out.
+        // SAFETY: `loan.payload_ptr` was validated in `poll` to point to at least
+        // `loan.payload_len <= validated_extent` readable bytes within the live SHM chunk pinned
+        // by `loan._sample`, and `target` is uniquely borrowed with length `loan.payload_len`.
         #[allow(unsafe_code)]
-        {
-            // SAFETY: `loan.payload_offset + loan.payload_len <= region.len()`, so `src_ptr`
-            // stays within the live sample allocation with original pointer provenance intact.
-            let src_ptr = unsafe { region.as_ptr().add(loan.payload_offset) };
-            // SAFETY: `src_ptr` is valid for `target.len() == loan.payload_len` contiguous byte
-            // reads and `target` is uniquely borrowed.
-            unsafe { volatile_copy_out(src_ptr, target) };
+        unsafe {
+            volatile_copy_out(loan.payload_ptr, target);
         }
         Ok(Some(loan.payload_len))
     }
@@ -2030,8 +2119,11 @@ where
         if !matches {
             return Err(LeaseError::consumed(UStatusCode::FAILED_PRECONDITION));
         }
-        if let Some(entry) = self.loans.get_mut(idx) {
-            let _dropped = entry.take();
+        let Some(entry) = self.loans.get_mut(idx) else {
+            return Err(LeaseError::consumed(UStatusCode::INTERNAL));
+        };
+        if entry.take().is_none() {
+            return Err(LeaseError::consumed(UStatusCode::INTERNAL));
         }
         // Stock `iceoryx2::sample::Sample::drop` relinquishes our read-only shared view without
         // scrubbing shared memory or confirming physical return-queue reclamation.
@@ -4358,6 +4450,431 @@ mod tests {
                 Ok(ReleaseOutcome::SharedRelinquished)
             );
 
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&root);
+        result
+    }
+
+    #[test]
+    fn copy_payload_into_and_held_payload_ignore_post_poll_element_count_mutation(
+    ) -> Result<(), String> {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let root = temp_root("post-poll-elem-count");
+        let codec = TestAttrsCodec::default();
+        let topic = test_topic()?;
+        let spec = RouteSpec::new(&topic, None, WireFormatId(1));
+        let cfg = ShmServiceConfig::new("uprotocol/v0/unit/post_poll_elem_count", 64, 64)
+            .with_root_path(&root)
+            .with_payload_alignment(16)
+            .with_max_publishers(1)
+            .with_max_subscribers(1)
+            .with_max_loaned_samples(1)
+            .with_subscriber_max_buffer_size(2)
+            .with_subscriber_max_borrowed_samples(2);
+
+        let result = (|| -> Result<(), String> {
+            let mut sub = TestSub::<2, 64>::open_or_create(&cfg, codec, TransportOrigin(701))
+                .map_err(|e| format!("sub: {e}"))?;
+            let mut pub_port = TestPub::<2, 64>::open_or_create(&cfg, codec, TransportOrigin(702))
+                .map_err(|e| format!("pub: {e}"))?;
+            pub_port
+                .update_connections()
+                .map_err(|e| format!("pub connect: {e}"))?;
+            sub.update_connections()
+                .map_err(|e| format!("sub connect: {e}"))?;
+
+            let tx_route = pub_port
+                .prepare_tx(
+                    spec,
+                    RouteSetup::new(
+                        AdmissionPath::DirectTrustedSealed,
+                        RouteDirection::SendOnly,
+                        16,
+                        64,
+                    )
+                    .map_err(|e| format!("tx setup: {e}"))?,
+                )
+                .map_err(|e| format!("prepare_tx: {e}"))?;
+
+            let pub_id = pub_port.publisher.id().value();
+            let shm_path = find_publisher_shm_data_file(pub_id)?;
+            let pub_id_lo = u64::try_from(pub_id & u128::from(u64::MAX))
+                .map_err(|_| String::from("pub_id_lo"))?;
+            let pub_id_hi = u64::try_from(pub_id >> 64).map_err(|_| String::from("pub_id_hi"))?;
+
+            let hdr = UAttributesRef::publish(
+                TEST_UUID,
+                TopicAddress::new(&topic).map_err(|e| format!("topic: {e:?}"))?,
+            )
+            .map_err(|e| format!("hdr: {e}"))?
+            .with_encoding(EncodingId(1));
+            let encoded_meta = encode_test_meta(&hdr)?;
+            let payload_offset = checked_align_up(encoded_meta.len(), 16)
+                .ok_or_else(|| String::from("align overflow"))?;
+
+            let mut payload = [0u8; 32];
+            for (idx, b) in payload.iter_mut().enumerate() {
+                *b = u8::try_from((idx.wrapping_mul(7).wrapping_add(0x31)) & 0xFF).unwrap_or(1)
+                    | 0x01;
+            }
+            let total_len = payload_offset
+                .checked_add(payload.len())
+                .ok_or_else(|| String::from("total_len overflow"))?;
+            let total_len_u64 =
+                u64::try_from(total_len).map_err(|_| String::from("total_len u64"))?;
+            let meta_len_u64 =
+                u64::try_from(encoded_meta.len()).map_err(|_| String::from("meta_len u64"))?;
+            let payload_offset_u64 =
+                u64::try_from(payload_offset).map_err(|_| String::from("payload_offset u64"))?;
+            let payload_len_u64 =
+                u64::try_from(payload.len()).map_err(|_| String::from("payload_len u64"))?;
+
+            let v0_hdr_bytes =
+                UProtocolShmHeader::new(meta_len_u64, payload_offset_u64, payload_len_u64, 16)
+                    .to_native_bytes();
+            let mut expected_hdr_window = vec::Vec::with_capacity(32 + crate::header::HEADER_SIZE);
+            expected_hdr_window.extend_from_slice(&pub_id_lo.to_ne_bytes());
+            expected_hdr_window.extend_from_slice(&pub_id_hi.to_ne_bytes());
+            expected_hdr_window.extend_from_slice(&total_len_u64.to_ne_bytes());
+            expected_hdr_window.extend_from_slice(&0u64.to_ne_bytes());
+            expected_hdr_window.extend_from_slice(&v0_hdr_bytes);
+
+            let frame_meta = FrameMetaRef::for_len(&hdr, Some(payload.len()), WireFormatId(1))
+                .map_err(|e| format!("frame_meta: {e}"))?;
+            let payload_u32 = u32::try_from(payload.len()).map_err(|_| String::from("len u32"))?;
+
+            for path in [
+                AdmissionPath::SnapshotUntrustedWriter,
+                AdmissionPath::DirectTrustedSealed,
+            ] {
+                let rx_route = sub
+                    .prepare_rx(
+                        spec,
+                        RouteSetup::new(path, RouteDirection::ReceiveOnly, 16, 64)
+                            .map_err(|e| format!("rx setup ({path:?}): {e}"))?,
+                    )
+                    .map_err(|e| format!("prepare_rx ({path:?}): {e}"))?;
+
+                let res = pub_port
+                    .reserve(tx_route, &frame_meta, Some(&encoded_meta))
+                    .map_err(|e| format!("reserve ({path:?}): {e}"))?;
+                pub_port
+                    .slot_mut(&res)
+                    .map_err(|e| format!("slot_mut ({path:?}): {e}"))?
+                    .copy_from_slice(&payload);
+                pub_port
+                    .commit(res, Some(payload_u32))
+                    .map_err(|e| format!("commit ({path:?}): {e}"))?;
+
+                let lease = sub
+                    .poll(rx_route, sub.drain_mark())
+                    .map_err(|e| format!("poll ({path:?}): {e}"))?
+                    .ok_or_else(|| format!("missing frame ({path:?})"))?;
+
+                let shm_bytes = std::fs::read(&shm_path).map_err(|e| format!("read shm: {e}"))?;
+                let win_offset = find_subslice(&shm_bytes, &expected_hdr_window)
+                    .ok_or_else(|| format!("chunk header window not found in shm ({path:?})"))?;
+                if let Some(after) = shm_bytes.get(win_offset.saturating_add(1)..) {
+                    assert!(
+                        find_subslice(after, &expected_hdr_window).is_none(),
+                        "expected unique chunk header window in shm"
+                    );
+                }
+                let elem_count_offset = win_offset
+                    .checked_add(16)
+                    .ok_or_else(|| String::from("elem_count_offset overflow"))?;
+                let elem_count_offset_u64 = u64::try_from(elem_count_offset)
+                    .map_err(|_| String::from("elem_count_offset u64"))?;
+
+                // Mutate `Header::number_of_elements` to 0 in `/dev/shm/*.data` AFTER `poll`
+                // validated and issued `lease`.
+                {
+                    let mut file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&shm_path)
+                        .map_err(|e| format!("open shm rw: {e}"))?;
+                    file.seek(SeekFrom::Start(elem_count_offset_u64))
+                        .map_err(|e| format!("seek shm: {e}"))?;
+                    file.write_all(&0u64.to_ne_bytes())
+                        .map_err(|e| format!("write mutated element count: {e}"))?;
+                }
+
+                match path {
+                    AdmissionPath::SnapshotUntrustedWriter => {
+                        assert_eq!(sub.payload(&lease), Err(UStatusCode::FAILED_PRECONDITION));
+                    }
+                    AdmissionPath::DirectTrustedSealed => {
+                        assert_eq!(
+                            sub.payload(&lease),
+                            Ok(Some(&payload[..])),
+                            "Held Rx::payload must use poll-validated pointer/len without re-reading element count"
+                        );
+                    }
+                }
+
+                let mut out = [0u8; 32];
+                assert_eq!(
+                    sub.copy_payload_into(&lease, &mut out),
+                    Ok(Some(payload.len())),
+                    "Rx::copy_payload_into ({path:?}) must copy from poll-validated pointer without re-reading element count"
+                );
+                assert_eq!(out, payload);
+
+                // Restore original element count before releasing the sample.
+                {
+                    let mut file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&shm_path)
+                        .map_err(|e| format!("open shm restore: {e}"))?;
+                    file.seek(SeekFrom::Start(elem_count_offset_u64))
+                        .map_err(|e| format!("seek shm restore: {e}"))?;
+                    file.write_all(&total_len_u64.to_ne_bytes())
+                        .map_err(|e| format!("restore element count: {e}"))?;
+                }
+
+                assert_eq!(sub.release(lease), Ok(ReleaseOutcome::SharedRelinquished));
+                sub.retire_rx(rx_route)
+                    .map_err(|e| format!("retire_rx ({path:?}): {e}"))?;
+            }
+
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&root);
+        result
+    }
+
+    #[test]
+    fn retire_rx_drains_all_queued_frames_across_multiple_publishers() -> Result<(), String> {
+        let root = temp_root("retire-multi-pub");
+        let codec = TestAttrsCodec::default();
+        let topic = test_topic()?;
+        let spec = RouteSpec::new(&topic, None, WireFormatId(1));
+        let cfg = ShmServiceConfig::new("uprotocol/v0/unit/retire_multi_pub", 64, 64)
+            .with_root_path(&root)
+            .with_max_publishers(2)
+            .with_max_subscribers(1)
+            .with_max_loaned_samples(2)
+            .with_subscriber_max_buffer_size(4)
+            .with_subscriber_max_borrowed_samples(2);
+
+        let result = (|| -> Result<(), String> {
+            let mut sub = TestSub::<2, 64>::open_or_create(&cfg, codec, TransportOrigin(710))
+                .map_err(|e| format!("sub: {e}"))?;
+            let mut pub1 = TestPub::<2, 64>::open_or_create(&cfg, codec, TransportOrigin(711))
+                .map_err(|e| format!("pub1: {e}"))?;
+            let mut pub2 = TestPub::<2, 64>::open_or_create(&cfg, codec, TransportOrigin(712))
+                .map_err(|e| format!("pub2: {e}"))?;
+            pub1.update_connections()
+                .map_err(|e| format!("pub1 connect: {e}"))?;
+            pub2.update_connections()
+                .map_err(|e| format!("pub2 connect: {e}"))?;
+            sub.update_connections()
+                .map_err(|e| format!("sub connect: {e}"))?;
+
+            let tx_setup = RouteSetup::new(
+                AdmissionPath::DirectTrustedSealed,
+                RouteDirection::SendOnly,
+                1,
+                64,
+            )
+            .map_err(|e| format!("tx setup: {e}"))?;
+            let rx_setup = RouteSetup::new(
+                AdmissionPath::DirectTrustedSealed,
+                RouteDirection::ReceiveOnly,
+                1,
+                64,
+            )
+            .map_err(|e| format!("rx setup: {e}"))?;
+            let tx1 = pub1
+                .prepare_tx(spec, tx_setup)
+                .map_err(|e| format!("prepare tx1: {e}"))?;
+            let tx2 = pub2
+                .prepare_tx(spec, tx_setup)
+                .map_err(|e| format!("prepare tx2: {e}"))?;
+            let rx1 = sub
+                .prepare_rx(spec, rx_setup)
+                .map_err(|e| format!("prepare rx1: {e}"))?;
+
+            let make_msg = |body: &'static [u8]| -> Result<UMessage<'_>, String> {
+                Ok(UMessage::publish(
+                    TEST_UUID,
+                    TopicAddress::new(&topic).map_err(|e| format!("topic: {e:?}"))?,
+                )
+                .map_err(|e| format!("msg: {e}"))?
+                .with_payload(EncodingId(1), body))
+            };
+
+            // Queue 4 frames from each of 2 publishers (8 total > buffer_size == 4).
+            for body in [&b"p1-0"[..], &b"p1-1"[..], &b"p1-2"[..], &b"p1-3"[..]] {
+                pub1.send(tx1, &make_msg(body)?, WireFormatId(1))
+                    .map_err(|e| format!("pub1 send: {e}"))?;
+            }
+            for body in [&b"p2-0"[..], &b"p2-1"[..], &b"p2-2"[..], &b"p2-3"[..]] {
+                pub2.send(tx2, &make_msg(body)?, WireFormatId(1))
+                    .map_err(|e| format!("pub2 send: {e}"))?;
+            }
+
+            sub.retire_rx(rx1).map_err(|e| format!("retire rx1: {e}"))?;
+
+            let rx2 = sub
+                .prepare_rx(spec, rx_setup)
+                .map_err(|e| format!("prepare rx2: {e}"))?;
+            assert_eq!(
+                sub.poll(rx2, sub.drain_mark()),
+                Ok(None),
+                "retire_rx must discard all 8 queued pre-retire frames across both publishers"
+            );
+
+            // Fresh post-retire traffic still delivers cleanly.
+            pub1.send(tx1, &make_msg(b"post-retire")?, WireFormatId(1))
+                .map_err(|e| format!("pub1 post send: {e}"))?;
+            let lease = sub
+                .poll(rx2, sub.drain_mark())
+                .map_err(|e| format!("poll post-retire: {e}"))?
+                .ok_or_else(|| String::from("missing post-retire frame"))?;
+            assert_eq!(sub.payload(&lease), Ok(Some(&b"post-retire"[..])));
+            assert_eq!(sub.release(lease), Ok(ReleaseOutcome::SharedRelinquished));
+
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&root);
+        result
+    }
+
+    #[test]
+    fn bounded_partial_commit_zeroes_dirty_tail_bytes_in_live_shm() -> Result<(), String> {
+        let root = temp_root("dirty-tail");
+        let codec = TestAttrsCodec::default();
+        let topic = test_topic()?;
+        let spec = RouteSpec::new(&topic, None, WireFormatId(1));
+        let cfg = ShmServiceConfig::new("uprotocol/v0/unit/dirty_tail", 64, 64)
+            .with_root_path(&root)
+            .with_payload_alignment(16)
+            .with_max_publishers(1)
+            .with_max_subscribers(1)
+            .with_max_loaned_samples(1)
+            .with_subscriber_max_buffer_size(2)
+            .with_subscriber_max_borrowed_samples(2);
+
+        let result = (|| -> Result<(), String> {
+            let mut sub = TestSub::<2, 64>::open_or_create(&cfg, codec, TransportOrigin(720))
+                .map_err(|e| format!("sub: {e}"))?;
+            let mut pub_port = TestPub::<2, 64>::open_or_create(&cfg, codec, TransportOrigin(721))
+                .map_err(|e| format!("pub: {e}"))?;
+            pub_port
+                .update_connections()
+                .map_err(|e| format!("pub connect: {e}"))?;
+            sub.update_connections()
+                .map_err(|e| format!("sub connect: {e}"))?;
+
+            let tx_route = pub_port
+                .prepare_tx(
+                    spec,
+                    RouteSetup::new(
+                        AdmissionPath::DirectTrustedSealed,
+                        RouteDirection::SendOnly,
+                        16,
+                        64,
+                    )
+                    .map_err(|e| format!("tx setup: {e}"))?
+                    .with_sizing(PayloadSizing::Bounded),
+                )
+                .map_err(|e| format!("prepare_tx: {e}"))?;
+            let rx_route = sub
+                .prepare_rx(
+                    spec,
+                    RouteSetup::new(
+                        AdmissionPath::DirectTrustedSealed,
+                        RouteDirection::ReceiveOnly,
+                        16,
+                        64,
+                    )
+                    .map_err(|e| format!("rx setup: {e}"))?,
+                )
+                .map_err(|e| format!("prepare_rx: {e}"))?;
+
+            let pub_id = pub_port.publisher.id().value();
+            let shm_path = find_publisher_shm_data_file(pub_id)?;
+
+            let hdr = UAttributesRef::publish(
+                TEST_UUID,
+                TopicAddress::new(&topic).map_err(|e| format!("topic: {e:?}"))?,
+            )
+            .map_err(|e| format!("hdr: {e}"))?
+            .with_encoding(EncodingId(1));
+            let encoded_meta = encode_test_meta(&hdr)?;
+            let payload_offset = checked_align_up(encoded_meta.len(), 16)
+                .ok_or_else(|| String::from("align overflow"))?;
+            let gap_len = payload_offset.saturating_sub(encoded_meta.len());
+            assert!(
+                gap_len > 0,
+                "expected non-empty alignment gap for 16-byte aligned test frame"
+            );
+
+            let cap_meta = FrameMetaRef::for_len(&hdr, Some(32), WireFormatId(1))
+                .map_err(|e| format!("cap_meta: {e}"))?;
+            let res = pub_port
+                .reserve(tx_route, &cap_meta, Some(&encoded_meta))
+                .map_err(|e| format!("reserve: {e}"))?;
+
+            let dirty_tail = [0xDBu8; 27];
+            {
+                let slot = pub_port
+                    .slot_mut(&res)
+                    .map_err(|e| format!("slot_mut: {e}"))?;
+                assert_eq!(slot.len(), 32);
+                slot.fill(0xDB);
+                if let Some(head) = slot.get_mut(..5) {
+                    head.copy_from_slice(b"short");
+                }
+            }
+
+            // Confirm the dirty tail bytes exist in live SHM before commit.
+            let shm_before =
+                std::fs::read(&shm_path).map_err(|e| format!("read shm before: {e}"))?;
+            assert!(
+                find_subslice(&shm_before, &dirty_tail).is_some(),
+                "dirty tail sentinel should be present in SHM before commit"
+            );
+
+            pub_port
+                .commit(res, Some(5))
+                .map_err(|e| format!("commit partial: {e}"))?;
+
+            let lease = sub
+                .poll(rx_route, sub.drain_mark())
+                .map_err(|e| format!("poll partial: {e}"))?
+                .ok_or_else(|| String::from("missing partial frame"))?;
+            assert_eq!(
+                sub.metadata_bytes(&lease),
+                Ok(Some(encoded_meta.as_slice()))
+            );
+            assert_eq!(sub.payload(&lease), Ok(Some(&b"short"[..])));
+
+            let mut expected_region = vec::Vec::with_capacity(payload_offset + 32);
+            expected_region.extend_from_slice(&encoded_meta);
+            expected_region.resize(payload_offset, 0u8);
+            expected_region.extend_from_slice(b"short");
+            expected_region.extend_from_slice(&[0u8; 27]);
+
+            let shm_after = std::fs::read(&shm_path).map_err(|e| format!("read shm after: {e}"))?;
+            assert!(
+                find_subslice(&shm_after, &expected_region).is_some(),
+                "committed Bounded partial frame must zero both alignment gap and 27-byte dirty tail in SHM"
+            );
+            assert!(
+                find_subslice(&shm_after, &dirty_tail).is_none(),
+                "dirty tail bytes must not remain in SHM after partial Bounded commit"
+            );
+
+            assert_eq!(sub.release(lease), Ok(ReleaseOutcome::SharedRelinquished));
             Ok(())
         })();
 

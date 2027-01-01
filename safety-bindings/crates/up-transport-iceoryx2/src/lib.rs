@@ -32,16 +32,25 @@
 //!   may fail after partial delivery to earlier subscribers). Unsent loans aborted via
 //!   [`up_core::Tx::abort`], rejected before send, or dropped while reserved volatile-zero the
 //!   entire loaned byte slice and all 40 bytes of [`UProtocolShmHeader`].
-//! - **Upstream `iceoryx2 0.11.0` `SourceAccess` observation boundary:** On
+//! - **Residual upstream `iceoryx2 0.11.0` `SourceAccess` observation boundary:** On
 //!   [`up_core::LoanAccessClass::SourceAccess`] routes, [`up_core::Rx::payload`] (and therefore
 //!   [`up_core::Rx::message`] / [`up_core::Rx::recv`]) refuses direct `&[u8]` borrows with
-//!   [`up_core::UStatusCode::FAILED_PRECONDITION`], and [`up_core::Rx::copy_payload_into`]
-//!   copies out via byte-wise `core::ptr::read_volatile` plus `compiler_fence(Ordering::Acquire)`.
-//!   Stock `iceoryx2 0.11.0` keeps `Sample::chunk` `pub(crate)` and exposes no slice-free raw
-//!   pointer method (`iceoryx2/src/sample.rs:116-124,186-188,198-205`): calling
-//!   `sample.payload()` transiently constructs `&[u8]` inside upstream `iceoryx2` before this
-//!   binding extracts `as_ptr()`, and `read_volatile` prevents compiler elision or re-reads
-//!   after copy-out without synchronizing a concurrently mutating untrusted writer.
+//!   [`up_core::UStatusCode::FAILED_PRECONDITION`]. [`up_core::Rx::copy_payload_into`] forms
+//!   **zero** shared slices and never re-reads the chunk element count: it copies strictly from
+//!   the poll-validated raw payload pointer cached in the receive loan via byte-wise
+//!   `core::ptr::read_volatile` plus `compiler_fence(Ordering::Acquire)`. However, inside
+//!   [`up_core::Rx::poll`], stock `iceoryx2 = "=0.11.0"` keeps `Sample::chunk` `pub(crate)` and
+//!   still forms one transient `&[u8]` (`payload()`), one `&UProtocolShmHeader`
+//!   (`user_header()`, immediately snapshotted via volatile byte-wise copy-out), and one
+//!   `&Header` (`header()`) per arrival (`iceoryx2/src/sample.rs:116-124,186-188,198-205`).
+//!   Concurrent-writer (`SourceAccess`) soundness against a maliciously mutating writer during
+//!   `poll` is therefore NOT claimed on stock `iceoryx2 0.11.0` and remains an explicit AoU
+//!   boundary.
+//! - [`up_core::Rx::retire_rx`] discards unread queued frames across publisher connections up to
+//!   `max_publishers * buffer_size` (stopping on `Ok(None)`). If caller-held
+//!   [`up_core::lease::RxLease`] tokens saturate a connection's
+//!   `subscriber_max_borrowed_samples`, frames queued behind that borrow-limited connection cannot
+//!   be dequeued until those leases are released.
 //! - [`UProtocolShmHeader`] implements the `v0` 40-byte native header layout
 //!   (`#[type_name("uprotocol.shm.UProtocolShmHeader.v0")]`) with no in-hop CRC, no encoding ID,
 //!   and no wire sequence counter. Accepted residual: random in-hop corruption of Plain payloads
