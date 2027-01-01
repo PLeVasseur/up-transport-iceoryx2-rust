@@ -891,10 +891,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "up-core"
+version = "0.1.0"
+source = "git+https://github.com/PLeVasseur/up-rust?rev=6a5c267285137e7fe0f20df5e72df25f1c57ce29#6a5c267285137e7fe0f20df5e72df25f1c57ce29"
+
+[[package]]
 name = "up-transport-iceoryx2"
 version = "0.1.0"
 dependencies = [
  "iceoryx2",
+ "up-core",
 ]
 
 [[package]]
@@ -902,6 +908,7 @@ name = "up-transport-iceoryx2-diag-shm-smoke"
 version = "0.1.0"
 dependencies = [
  "iceoryx2",
+ "up-core",
  "up-transport-iceoryx2",
 ]
 

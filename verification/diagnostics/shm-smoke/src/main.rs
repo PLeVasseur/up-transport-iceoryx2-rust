@@ -2,10 +2,11 @@
 //! Real multi-process shared-memory CLI helper (`up-iox2-bench`) for `up-transport-iceoryx2`.
 //!
 //! Subcommands:
-//! - `pub`: publishes deterministic serialized `v0` frames over `Iceoryx2ShmPublisher`.
-//! - `sub`: attaches an `Iceoryx2ShmSubscriber`, signals readiness, receives and prints frames.
+//! - `pub`: publishes deterministic `v0` frames via `up_core::Tx` over `Iceoryx2ShmPublisher`.
+//! - `sub`: attaches an `Iceoryx2ShmSubscriber`, signals readiness, receives via `up_core::Rx`
+//!   (supporting both `Held` and `SourceAccess` routes), and prints frame evidence.
 //! - `faulty-pub`: independent raw `iceoryx2 = "=0.11.0"` peer injecting malformed `v0` headers
-//!   (including retired `UPS1` byte 0 = `0x55`) and verifying typed fail-closed refusals.
+//!   (including retired `UPS1` byte 0 = `0x55`) plus a trailing valid sentinel frame.
 //! - `bench`: spawns real separate publisher and subscriber OS processes for a live SHM smoke run.
 
 #![deny(unsafe_code)]
@@ -25,17 +26,26 @@ use iceoryx2::prelude::{
     Alignment, AllocationStrategy, Path as IoxPath, PortFactory as _, SemanticString, ServiceName,
     SignalHandlingMode, ZeroCopySend, ipc,
 };
-use up_transport_iceoryx2::{
-    FrameError, Iceoryx2ShmPublisher, Iceoryx2ShmSubscriber, RouteLimits, ShmServiceConfig,
-    TransportError, UProtocolShmHeader,
+use up_core::frame::{AdmissionPath, LoanAccessClass, TransportOrigin};
+use up_core::{
+    FrameMetaRef, ReleaseOutcome, RouteDirection, RouteSetup, RouteSpec, Rx, Tx, UStatusCode,
 };
+use up_transport_iceoryx2::{
+    Iceoryx2ShmPublisher, Iceoryx2ShmSubscriber, RouteLimits, ShmServiceConfig, UProtocolShmHeader,
+};
+use up_transport_iceoryx2_diag_shm_smoke::{DiagAttrsCodec, build_diag_frame_meta, diag_topic};
 
 const DEFAULT_META_LEN: usize = 32;
 const DEFAULT_PAYLOAD_LEN: usize = 96;
-const DEFAULT_MAX_META: usize = 64;
+const DEFAULT_MAX_META: usize = 94;
 const DEFAULT_MAX_PAYLOAD: usize = 256;
 const DEFAULT_ALIGNMENT: usize = 1;
 const DEFAULT_TIMEOUT_MS: u64 = 3000;
+const DIAG_SLOTS: usize = 4;
+const DIAG_META_CAP: usize = 128;
+
+type DiagPub = Iceoryx2ShmPublisher<DIAG_SLOTS, DIAG_META_CAP, 64, 128, DiagAttrsCodec>;
+type DiagSub = Iceoryx2ShmSubscriber<DIAG_SLOTS, DIAG_META_CAP, 64, 128, DiagAttrsCodec>;
 
 /// Independent wire-compatible 40-byte `v0` header used ONLY by `faulty-pub` to simulate a
 /// separate peer process writing malformed headers over raw `iceoryx2` IPC.
@@ -159,19 +169,14 @@ fn parse_u8(args: &[String], key: &str, default: u8) -> Result<u8, String> {
     }
 }
 
-fn make_frame_bytes(meta_len: usize, payload_len: usize, seed: u8, seq: u64) -> (Vec<u8>, Vec<u8>) {
+fn make_payload_bytes(payload_len: usize, seed: u8, seq: u64) -> Vec<u8> {
     let seq_low = u8::try_from(seq & 0xFF).unwrap_or(0);
-    let mut meta = vec![0u8; meta_len];
-    for (idx, byte) in meta.iter_mut().enumerate() {
-        let i = u8::try_from(idx & 0xFF).unwrap_or(0);
-        *byte = seed.wrapping_add(i) ^ seq_low;
-    }
     let mut payload = vec![0u8; payload_len];
     for (idx, byte) in payload.iter_mut().enumerate() {
         let i = u8::try_from(idx & 0xFF).unwrap_or(0);
         *byte = seed.wrapping_mul(3).wrapping_add(i.wrapping_mul(5)) ^ seq_low.wrapping_add(0xA5);
     }
-    (meta, payload)
+    payload
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -212,25 +217,6 @@ fn wait_for_files(paths: &[&str], timeout_ms: u64) -> Result<(), String> {
     }
 }
 
-fn classify_frame_error(err: FrameError) -> &'static str {
-    match err {
-        FrameError::InvalidHeaderStorage => "InvalidHeaderStorage",
-        FrameError::UnsupportedVersion { .. } => "UnsupportedVersion",
-        FrameError::NonZeroReserved { .. } => "NonZeroReserved",
-        FrameError::WidthExceeded => "WidthExceeded",
-        FrameError::InvalidAlignment { .. } => "InvalidAlignment",
-        FrameError::PayloadOverlapsMetadata { .. } => "PayloadOverlapsMetadata",
-        FrameError::SliceLengthUnrepresentable { .. } => "SliceLengthUnrepresentable",
-        FrameError::EmptyMetadata => "EmptyMetadata",
-        FrameError::MetadataExceedsMax { .. } => "MetadataExceedsMax",
-        FrameError::PayloadExceedsMax { .. } => "PayloadExceedsMax",
-        FrameError::SliceExceedsRouteMax { .. } => "SliceExceedsRouteMax",
-        FrameError::ExtentExceedsSlice { .. } => "ExtentExceedsSlice",
-        FrameError::AddressOverflow => "AddressOverflow",
-        FrameError::MisalignedPayload { .. } => "MisalignedPayload",
-    }
-}
-
 fn cmd_pub(args: &[String]) -> Result<(), String> {
     let root = parse_flag_value(args, "--root")?.ok_or("--root required")?;
     let service = parse_flag_value(args, "--service")?.ok_or("--service required")?;
@@ -250,51 +236,68 @@ fn cmd_pub(args: &[String]) -> Result<(), String> {
         wait_for_files(&wait_ready, timeout_ms)?;
     }
 
+    let topic = diag_topic()?;
     let cfg = ShmServiceConfig::new(service, max_meta, max_payload)
         .with_root_path(root)
         .with_payload_alignment(alignment)
         .with_subscriber_max_buffer_size(buffer_size);
     let mut publisher =
-        Iceoryx2ShmPublisher::open_or_create(&cfg).map_err(|e| format!("publisher open: {e}"))?;
+        DiagPub::open_or_create(&cfg, DiagAttrsCodec::default(), TransportOrigin(1))
+            .map_err(|e| format!("publisher open: {e}"))?;
     publisher
         .update_connections()
         .map_err(|e| format!("publisher update_connections: {e}"))?;
 
+    let align_u32 = u32::try_from(alignment).map_err(|_| "alignment exceeds u32")?;
+    let max_payload_u32 = u32::try_from(max_payload).map_err(|_| "max_payload exceeds u32")?;
+    let max_meta_u32 = u32::try_from(max_meta).map_err(|_| "max_meta exceeds u32")?;
+    let setup = RouteSetup::new(
+        AdmissionPath::DirectTrustedSealed,
+        RouteDirection::SendOnly,
+        align_u32,
+        max_payload_u32,
+    )
+    .map_err(|e| format!("tx RouteSetup: {e}"))?
+    .with_max_metadata_len(max_meta_u32);
+    let spec = RouteSpec::new(&topic, None, DiagAttrsCodec::FORMAT);
+    let route = publisher
+        .prepare_tx(spec, setup)
+        .map_err(|e| format!("prepare_tx: {e}"))?;
+
     let pid = std::process::id();
     for idx in 0..count {
         let seq = u64::try_from(idx).map_err(|_| "frame count exceeds u64")?;
-        let (meta, payload) = make_frame_bytes(meta_len, payload_len, seed, seq);
-        let receipt = publisher
-            .publish(&meta, &payload)
-            .map_err(|e| format!("publish seq={seq} failed: {e}"))?;
+        let (attrs, meta_bytes) = build_diag_frame_meta(&topic, meta_len, seed, seq)?;
+        let payload = make_payload_bytes(payload_len, seed, seq);
+        let attrs_ref = attrs.as_attributes_ref();
+        let frame_meta =
+            FrameMetaRef::for_len(&attrs_ref, Some(payload.len()), DiagAttrsCodec::FORMAT)
+                .map_err(|e| format!("FrameMetaRef: {e}"))?;
 
-        let offset = usize::try_from(receipt.header.payload_offset)
-            .map_err(|_| "payload_offset exceeds usize")?;
-        let gap = offset.saturating_sub(meta.len());
-        let mut combined = Vec::with_capacity(offset.saturating_add(payload.len()));
-        combined.extend_from_slice(&meta);
-        combined.resize(meta.len().saturating_add(gap), 0u8);
-        combined.extend_from_slice(&payload);
+        let seq_before = publisher.next_frame_seq();
+        let reservation = publisher
+            .reserve(route, &frame_meta, Some(&meta_bytes))
+            .map_err(|e| format!("reserve seq={seq} failed: {e}"))?;
+        let slot = publisher
+            .slot_mut(&reservation)
+            .map_err(|e| format!("slot_mut seq={seq} failed: {e}"))?;
+        slot.copy_from_slice(&payload);
+        let written_u32 = u32::try_from(payload.len()).map_err(|_| "payload exceeds u32")?;
+        publisher
+            .commit(reservation, Some(written_u32))
+            .map_err(|e| format!("commit seq={seq} failed: {e}"))?;
 
         println!(
-            "PUB pid={pid} seq={} delivered={} version={} reserved_zero={} meta_len={} payload_offset={} payload_len={} alignment={} meta_hex={} payload_hex={} hex={}",
-            receipt.frame_seq,
-            receipt.delivered_subscribers,
-            receipt.header.version,
-            receipt.header.reserved == [0u8; 7],
-            receipt.header.metadata_len,
-            receipt.header.payload_offset,
-            receipt.header.payload_len,
-            receipt.header.alignment,
-            encode_hex(&meta),
+            "PUB pid={pid} seq={seq_before} meta_len={} payload_len={} alignment={alignment} meta_hex={} payload_hex={}",
+            meta_bytes.len(),
+            payload.len(),
+            encode_hex(&meta_bytes),
             encode_hex(&payload),
-            encode_hex(&combined),
         );
     }
     let _ = std::io::stdout().flush();
 
     if !wait_done.is_empty() {
-        // Keep publisher alive until subscriber processes confirm receipt (or timeout cleanly).
         let _ = wait_for_files(&wait_done, timeout_ms);
     }
 
@@ -310,16 +313,41 @@ fn cmd_sub(args: &[String]) -> Result<(), String> {
     let max_payload = parse_usize(args, "--max-payload", DEFAULT_MAX_PAYLOAD)?;
     let alignment = parse_usize(args, "--alignment", DEFAULT_ALIGNMENT)?;
     let buffer_size = parse_usize(args, "--buffer-size", 16)?;
+    let access_str = parse_flag_value(args, "--access")?.unwrap_or("held");
     let timeout_ms = parse_u64(args, "--timeout-ms", DEFAULT_TIMEOUT_MS)?;
     let ready_file = parse_flag_value(args, "--ready-file")?;
     let done_file = parse_flag_value(args, "--done-file")?;
 
+    let admission_path = match access_str {
+        "held" => AdmissionPath::DirectTrustedSealed,
+        "source" => AdmissionPath::SnapshotUntrustedWriter,
+        other => return Err(format!("unknown --access mode: {other}")),
+    };
+
+    let topic = diag_topic()?;
     let cfg = ShmServiceConfig::new(service, max_meta, max_payload)
         .with_root_path(root)
         .with_payload_alignment(alignment)
         .with_subscriber_max_buffer_size(buffer_size);
-    let subscriber =
-        Iceoryx2ShmSubscriber::open_or_create(&cfg).map_err(|e| format!("subscriber open: {e}"))?;
+    let mut subscriber =
+        DiagSub::open_or_create(&cfg, DiagAttrsCodec::default(), TransportOrigin(2))
+            .map_err(|e| format!("subscriber open: {e}"))?;
+
+    let align_u32 = u32::try_from(alignment).map_err(|_| "alignment exceeds u32")?;
+    let max_payload_u32 = u32::try_from(max_payload).map_err(|_| "max_payload exceeds u32")?;
+    let max_meta_u32 = u32::try_from(max_meta).map_err(|_| "max_meta exceeds u32")?;
+    let setup = RouteSetup::new(
+        admission_path,
+        RouteDirection::ReceiveOnly,
+        align_u32,
+        max_payload_u32,
+    )
+    .map_err(|e| format!("rx RouteSetup: {e}"))?
+    .with_max_metadata_len(max_meta_u32);
+    let spec = RouteSpec::new(&topic, None, DiagAttrsCodec::FORMAT);
+    let route = subscriber
+        .prepare_rx(spec, setup)
+        .map_err(|e| format!("prepare_rx: {e}"))?;
 
     let pid = std::process::id();
     if let Some(rf) = ready_file {
@@ -329,6 +357,7 @@ fn cmd_sub(args: &[String]) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut valid_seen = 0usize;
     let mut errors_seen = 0usize;
+    let mut copy_buf = vec![0u8; max_payload];
 
     let outcome = loop {
         if valid_seen >= expect_valid && errors_seen >= expect_errors {
@@ -341,36 +370,91 @@ fn cmd_sub(args: &[String]) -> Result<(), String> {
         }
 
         let _ = subscriber.update_connections();
-        match subscriber.receive() {
-            Ok(Some(sample)) => {
+        let mark = subscriber.drain_mark();
+        match subscriber.poll(route, mark) {
+            Ok(Some(lease)) => {
+                let res = (|| -> Result<(), String> {
+                    let raw_meta = subscriber
+                        .metadata_bytes(&lease)
+                        .map_err(|e| format!("metadata_bytes: {e}"))?
+                        .ok_or_else(|| "missing metadata_bytes".to_string())?;
+                    let evidence = subscriber
+                        .lease_evidence(&lease)
+                        .map_err(|e| format!("lease_evidence: {e}"))?;
+                    if !evidence.is_valid() {
+                        return Err(format!("invalid LeaseEvidence: {evidence:?}"));
+                    }
+                    let align_usize =
+                        usize::try_from(evidence.payload_align).map_err(|_| "align overflow")?;
+                    if evidence.payload_base == 0
+                        || !evidence.payload_base.is_multiple_of(align_usize)
+                    {
+                        return Err(format!(
+                            "unaligned or null payload_base in evidence: {evidence:?}"
+                        ));
+                    }
+
+                    let payload_bytes: Vec<u8> = match evidence.access_class {
+                        LoanAccessClass::Held => {
+                            let borrowed = subscriber
+                                .payload(&lease)
+                                .map_err(|e| format!("held payload: {e}"))?
+                                .ok_or_else(|| "missing held payload".to_string())?;
+                            if borrowed.as_ptr().addr() != evidence.payload_base {
+                                return Err("held payload address != payload_base".to_string());
+                            }
+                            borrowed.to_vec()
+                        }
+                        LoanAccessClass::SourceAccess => {
+                            if subscriber.payload(&lease) != Err(UStatusCode::FAILED_PRECONDITION) {
+                                return Err(
+                                    "SourceAccess route must refuse Rx::payload".to_string()
+                                );
+                            }
+                            let copied = subscriber
+                                .copy_payload_into(&lease, &mut copy_buf)
+                                .map_err(|e| format!("copy_payload_into: {e}"))?
+                                .ok_or_else(|| "missing copied payload".to_string())?;
+                            copy_buf
+                                .get(..copied)
+                                .ok_or_else(|| "copy_buf bounds".to_string())?
+                                .to_vec()
+                        }
+                    };
+
+                    println!(
+                        "SUB_OK pid={pid} access={access_str} payload_align={} meta_len={} payload_len={} meta_hex={} payload_hex={}",
+                        evidence.payload_align,
+                        raw_meta.len(),
+                        payload_bytes.len(),
+                        encode_hex(raw_meta),
+                        encode_hex(&payload_bytes),
+                    );
+                    Ok(())
+                })();
+
+                let release_outcome = subscriber.release(lease);
+                res?;
+                match release_outcome {
+                    Ok(ReleaseOutcome::SharedRelinquished) => {}
+                    Ok(other) => {
+                        break Err(format!("unexpected ReleaseOutcome: {other:?}"));
+                    }
+                    Err(err) => {
+                        break Err(format!("release failed: {err}"));
+                    }
+                }
                 valid_seen = valid_seen.saturating_add(1);
-                let h = sample.header();
-                println!(
-                    "SUB_OK pid={pid} origin={:032x} version={} reserved_zero={} meta_len={} payload_offset={} payload_len={} alignment={} meta_hex={} payload_hex={} frame_hex={}",
-                    sample.origin_publisher_id(),
-                    h.version,
-                    h.reserved == [0u8; 7],
-                    h.metadata_len,
-                    h.payload_offset,
-                    h.payload_len,
-                    h.alignment,
-                    encode_hex(sample.metadata()),
-                    encode_hex(sample.payload()),
-                    encode_hex(sample.frame_bytes()),
-                );
             }
             Ok(None) => {
                 thread::sleep(Duration::from_millis(2));
             }
-            Err(TransportError::InvalidFrame(fe)) => {
+            Err(status) if status == UStatusCode::DATA_LOSS => {
                 errors_seen = errors_seen.saturating_add(1);
-                println!(
-                    "SUB_ERR pid={pid} kind={} detail=\"{fe}\"",
-                    classify_frame_error(fe)
-                );
+                println!("SUB_ERR pid={pid} status=DATA_LOSS");
             }
             Err(other) => {
-                break Err(format!("unexpected subscriber transport error: {other}"));
+                break Err(format!("unexpected subscriber Rx::poll error: {other}"));
             }
         }
     };
@@ -520,6 +604,7 @@ fn cmd_faulty_pub(args: &[String]) -> Result<(), String> {
         .update_connections()
         .map_err(|e| format!("faulty-pub update_connections: {e:?}"))?;
 
+    let topic = diag_topic()?;
     let pid = std::process::id();
     let faults = [
         "ups1-bad-version",
@@ -535,14 +620,14 @@ fn cmd_faulty_pub(args: &[String]) -> Result<(), String> {
 
     for (idx, fault) in faults.iter().enumerate() {
         let seq = u64::try_from(idx).map_err(|_| "seq overflow")?;
+        let (_, meta_32) = build_diag_frame_meta(&topic, DEFAULT_META_LEN, 0x51, seq)?;
+        let payload_96 = make_payload_bytes(DEFAULT_PAYLOAD_LEN, 0x51, seq);
+        let mut combined_128 = Vec::with_capacity(meta_32.len() + payload_96.len());
+        combined_128.extend_from_slice(&meta_32);
+        combined_128.extend_from_slice(&payload_96);
+
         let (hdr, region) = match *fault {
             "ups1-bad-version" => {
-                // Retired UPS1 byte 0 = 0x55 ('U'), refused at Check 1 (`UnsupportedVersion`).
-                let (meta, payload) =
-                    make_frame_bytes(DEFAULT_META_LEN, DEFAULT_PAYLOAD_LEN, 0x51, seq);
-                let mut combined = Vec::with_capacity(meta.len() + payload.len());
-                combined.extend_from_slice(&meta);
-                combined.extend_from_slice(&payload);
                 let hdr = FaultyPeerHeader {
                     version: b'U',
                     reserved: [b'P', b'S', b'1', 0x01, 0x01, 0x02, 0x01],
@@ -551,14 +636,9 @@ fn cmd_faulty_pub(args: &[String]) -> Result<(), String> {
                     payload_len: 96,
                     alignment: 16,
                 };
-                (hdr, combined)
+                (hdr, combined_128)
             }
             "nonzero-reserved" => {
-                let (meta, payload) =
-                    make_frame_bytes(DEFAULT_META_LEN, DEFAULT_PAYLOAD_LEN, 0x51, seq);
-                let mut combined = Vec::with_capacity(meta.len() + payload.len());
-                combined.extend_from_slice(&meta);
-                combined.extend_from_slice(&payload);
                 let hdr = FaultyPeerHeader {
                     version: 0,
                     reserved: [0, 0, 0, 0, 0, 0, 0x01],
@@ -567,68 +647,46 @@ fn cmd_faulty_pub(args: &[String]) -> Result<(), String> {
                     payload_len: 96,
                     alignment: 16,
                 };
-                (hdr, combined)
+                (hdr, combined_128)
             }
             "bad-alignment-nonpow2" => {
-                let (meta, payload) =
-                    make_frame_bytes(DEFAULT_META_LEN, DEFAULT_PAYLOAD_LEN, 0x51, seq);
-                let mut combined = Vec::with_capacity(meta.len() + payload.len());
-                combined.extend_from_slice(&meta);
-                combined.extend_from_slice(&payload);
                 let hdr = FaultyPeerHeader::from(UProtocolShmHeader::new(32, 32, 96, 12));
-                (hdr, combined)
+                (hdr, combined_128)
             }
             "bad-alignment-below-min" => {
-                let (meta, payload) =
-                    make_frame_bytes(DEFAULT_META_LEN, DEFAULT_PAYLOAD_LEN, 0x51, seq);
-                let mut combined = Vec::with_capacity(meta.len() + payload.len());
-                combined.extend_from_slice(&meta);
-                combined.extend_from_slice(&payload);
                 let hdr = FaultyPeerHeader::from(UProtocolShmHeader::new(32, 32, 96, 8));
-                (hdr, combined)
+                (hdr, combined_128)
             }
             "payload-overlaps-metadata" => {
-                let (meta, payload) =
-                    make_frame_bytes(DEFAULT_META_LEN, DEFAULT_PAYLOAD_LEN, 0x51, seq);
-                let mut combined = Vec::with_capacity(meta.len() + payload.len());
-                combined.extend_from_slice(&meta);
-                combined.extend_from_slice(&payload);
                 let hdr = FaultyPeerHeader::from(UProtocolShmHeader::new(32, 16, 96, 16));
-                (hdr, combined)
+                (hdr, combined_128)
             }
             "empty-metadata" => {
-                let (meta, payload) =
-                    make_frame_bytes(DEFAULT_META_LEN, DEFAULT_PAYLOAD_LEN, 0x51, seq);
-                let mut combined = Vec::with_capacity(meta.len() + payload.len());
-                combined.extend_from_slice(&meta);
-                combined.extend_from_slice(&payload);
                 let hdr = FaultyPeerHeader::from(UProtocolShmHeader::new(0, 16, 96, 16));
-                (hdr, combined)
+                (hdr, combined_128)
             }
             "extent-exceeds-slice" => {
-                let (meta, payload) =
-                    make_frame_bytes(DEFAULT_META_LEN, DEFAULT_PAYLOAD_LEN, 0x51, seq);
-                let mut combined = Vec::with_capacity(meta.len() + payload.len());
-                combined.extend_from_slice(&meta);
-                combined.extend_from_slice(&payload);
-                // 32 + 97 = 129 > 128 actual slice bytes.
                 let hdr = FaultyPeerHeader::from(UProtocolShmHeader::new(32, 32, 97, 16));
-                (hdr, combined)
+                (hdr, combined_128)
             }
             "misaligned-payload-offset" => {
-                // Service has alignment=16 (`base % 16 == 0`), so offset=12 fails Check 7.
-                let region = vec![0xAAu8; 22];
-                let hdr = FaultyPeerHeader::from(UProtocolShmHeader::new(5, 12, 6, 16));
-                (hdr, region)
+                // Service has alignment=16 (`base % 16 == 0`), so offset=37 fails Check 7.
+                let (_, meta_37) = build_diag_frame_meta(&topic, 37, 0x51, seq)?;
+                let mut reg = Vec::with_capacity(43);
+                reg.extend_from_slice(&meta_37);
+                reg.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE]);
+                let hdr = FaultyPeerHeader::from(UProtocolShmHeader::new(37, 37, 6, 16));
+                (hdr, reg)
             }
             "valid-sentinel" => {
-                // Exact `proto1` `v0_aligned_gap` frame (meta=5, gap=11 zeroes, payload=6, align=16).
-                let region = vec![
-                    0x4D, 0x45, 0x54, 0x41, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                    0x00, 0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE,
-                ];
-                let hdr = FaultyPeerHeader::from(UProtocolShmHeader::new(5, 16, 6, 16));
-                (hdr, region)
+                // Valid `v0` aligned-gap frame (meta=37, gap=11 zeroes, offset=48, payload=6, align=16).
+                let (_, meta_37) = build_diag_frame_meta(&topic, 37, 0x51, seq)?;
+                let mut reg = Vec::with_capacity(54);
+                reg.extend_from_slice(&meta_37);
+                reg.resize(48, 0u8);
+                reg.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE]);
+                let hdr = FaultyPeerHeader::from(UProtocolShmHeader::new(37, 48, 6, 16));
+                (hdr, reg)
             }
             other => return Err(format!("unknown fault case: {other}")),
         };

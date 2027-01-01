@@ -410,7 +410,7 @@ impl UProtocolShmHeader {
 mod tests {
     use super::*;
 
-    /// Exact `proto1` `v0_contiguous.header.bin` golden vector (SHA-256
+    /// Exact `v0` contiguous golden vector (`v0_contiguous.header.bin`, SHA-256
     /// `eeea6bc6e622ec1c4068962797fa4d9163d9a7886b6e2e0b706e6a022472ebc4`, little-endian native
     /// processor byte order on `x86_64`): `metadata=8, offset=8, payload=4, alignment=8`.
     const GOLDEN_V0_CONTIGUOUS_HEADER_LE: [u8; HEADER_SIZE] = [
@@ -421,7 +421,7 @@ mod tests {
         0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // alignment=8
     ];
 
-    /// Exact `proto1` `v0_aligned_gap.header.bin` golden vector (SHA-256
+    /// Exact `v0` aligned-gap golden vector (`v0_aligned_gap.header.bin`, SHA-256
     /// `0d7c6a36dfdc367a4eb83f23b7ccdafefc527c77e6688d0c4efc18c76b73f1cb`, little-endian native
     /// processor byte order on `x86_64`): `metadata=5, offset=16, payload=6, alignment=16`.
     const GOLDEN_V0_ALIGNED_GAP_HEADER_LE: [u8; HEADER_SIZE] = [
@@ -432,7 +432,7 @@ mod tests {
         0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // alignment=16
     ];
 
-    /// Exact retired `UPS1` (`v1`) golden header vector from `proto1` (`ups1_live.header.bin`,
+    /// Exact retired `UPS1` (`v1`) golden header vector (`ups1_live.header.bin`,
     /// byte 0 = `b'U'` = `0x55`) used to prove fail-closed Check 1 refusal and progressive
     /// peel-back parity with `UPProtocol.Spec.Transport.Iceoryx2`.
     const LEGACY_UPS1_HEADER_LE: [u8; HEADER_SIZE] = [
@@ -478,7 +478,7 @@ mod tests {
     #[test]
     fn golden_v0_contiguous_and_aligned_gap_vectors_match_native_le_layout(
     ) -> Result<(), FrameError> {
-        // The two inlined `proto1` golden vectors encode `u64` fields in little-endian native
+        // The two inlined `v0` golden vectors encode `u64` fields in little-endian native
         // processor byte order (`x86_64-unknown-linux-gnu`).
         #[cfg(target_endian = "little")]
         {

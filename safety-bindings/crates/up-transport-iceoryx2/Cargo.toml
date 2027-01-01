@@ -11,6 +11,7 @@ publish = false
 
 [dependencies]
 iceoryx2 = { version = "=0.11.0", default-features = false }
+up-core = { git = "https://github.com/PLeVasseur/up-rust", rev = "6a5c267285137e7fe0f20df5e72df25f1c57ce29", default-features = false }
 
 [lints]
 workspace = true

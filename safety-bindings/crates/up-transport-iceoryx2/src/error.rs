@@ -169,7 +169,11 @@ impl fmt::Display for FrameError {
 
 impl core::error::Error for FrameError {}
 
-/// Errors returned by `Iceoryx2ShmPublisher` and `Iceoryx2ShmSubscriber` operations.
+/// Setup and connection errors returned by [`crate::Iceoryx2ShmPublisher`] and
+/// [`crate::Iceoryx2ShmSubscriber`].
+///
+/// Runtime transmit and receive operations go through [`up_core::Tx`] and [`up_core::Rx`],
+/// reporting [`up_core::UStatusCode`] and [`up_core::LeaseError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportError {
     /// Service or route configuration violated a static constraint.
@@ -186,42 +190,8 @@ pub enum TransportError {
     PublisherCreateFailed,
     /// Creating the subscriber port failed.
     SubscriberCreateFailed,
-    /// Explicit connection update failed.
+    /// Explicit connection update or queue probe failed.
     ConnectionUpdateFailed,
-    /// Transmit metadata length was zero (`v0` requires non-empty metadata).
-    EmptyMetadata,
-    /// Transmit metadata length exceeded the route limit.
-    MetadataExceedsMax {
-        /// Requested metadata length in bytes.
-        metadata_len: usize,
-        /// Route maximum metadata length in bytes.
-        max_metadata_len: usize,
-    },
-    /// Transmit payload length exceeded the route limit.
-    PayloadExceedsMax {
-        /// Requested payload length in bytes.
-        payload_len: usize,
-        /// Route maximum payload length in bytes.
-        max_payload_len: usize,
-    },
-    /// Computing aligned offset or transmit byte-region length overflowed.
-    LengthOverflow,
-    /// Sender-local monotonic frame sequence counter reached `u64::MAX` and cannot wrap.
-    SequenceExhausted,
-    /// Loaning a shared-memory slice from the publisher failed.
-    LoanFailed,
-    /// Sending a loaned sample through iceoryx2 failed.
-    SendFailed,
-    /// Receiving a sample from iceoryx2 failed.
-    ReceiveFailed,
-    /// A frame failed `v0` header or layout validation.
-    InvalidFrame(FrameError),
-}
-
-impl From<FrameError> for TransportError {
-    fn from(value: FrameError) -> Self {
-        Self::InvalidFrame(value)
-    }
 }
 
 impl fmt::Display for TransportError {
@@ -240,29 +210,6 @@ impl fmt::Display for TransportError {
             Self::PublisherCreateFailed => write!(f, "failed to create iceoryx2 publisher port"),
             Self::SubscriberCreateFailed => write!(f, "failed to create iceoryx2 subscriber port"),
             Self::ConnectionUpdateFailed => write!(f, "failed to update iceoryx2 port connections"),
-            Self::EmptyMetadata => {
-                write!(f, "transmit metadata length must be greater than zero")
-            }
-            Self::MetadataExceedsMax {
-                metadata_len,
-                max_metadata_len,
-            } => write!(
-                f,
-                "transmit metadata length {metadata_len} exceeds max {max_metadata_len}"
-            ),
-            Self::PayloadExceedsMax {
-                payload_len,
-                max_payload_len,
-            } => write!(
-                f,
-                "transmit payload length {payload_len} exceeds max {max_payload_len}"
-            ),
-            Self::LengthOverflow => write!(f, "transmit frame length overflow"),
-            Self::SequenceExhausted => write!(f, "sender-local frame sequence counter exhausted"),
-            Self::LoanFailed => write!(f, "failed to loan iceoryx2 shared-memory slice"),
-            Self::SendFailed => write!(f, "failed to send loaned iceoryx2 sample"),
-            Self::ReceiveFailed => write!(f, "failed to receive sample from iceoryx2 subscriber"),
-            Self::InvalidFrame(err) => write!(f, "invalid SHM frame: {err}"),
         }
     }
 }
