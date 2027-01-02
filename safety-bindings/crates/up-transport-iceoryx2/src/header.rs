@@ -137,6 +137,7 @@ unsafe impl ZeroCopySend for AtomicByte {
 impl AtomicByte {
     /// Performs a relaxed atomic byte load from shared memory.
     #[inline]
+    #[allow(dead_code)]
     pub(crate) fn load_relaxed(&self) -> u8 {
         self.0.load(Ordering::Relaxed)
     }

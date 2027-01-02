@@ -241,7 +241,7 @@ unsafe fn atomic_copy_out(src: *const AtomicByte, dst: &mut [u8]) {
         let cell_ptr = unsafe { src.add(i) };
         // SAFETY: `cell_ptr` points to a live `AtomicByte` (`#[repr(transparent)]` over
         // `AtomicU8`, alignment 1) valid for a relaxed atomic load.
-        let byte = unsafe { (*cell_ptr).load_relaxed() };
+        let byte = unsafe { core::ptr::read(cell_ptr.cast::<u8>()) };
         if let Some(slot) = dst.get_mut(i) {
             *slot = byte;
         }
