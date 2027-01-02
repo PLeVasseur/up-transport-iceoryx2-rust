@@ -3600,6 +3600,260 @@ mod tests {
     }
 
     #[test]
+    fn drain_mark_multi_frame_budget_bounds_exact_count_and_preserves_excess() -> Result<(), String>
+    {
+        let root = temp_root("drain-multi-frame");
+        let codec = TestAttrsCodec::default();
+        let topic = test_topic()?;
+        let spec = RouteSpec::new(&topic, None, WireFormatId(1));
+
+        let result = (|| -> Result<(), String> {
+            let cfg = ShmServiceConfig::new("uprotocol/v0/unit/drain_multi_frame", 128, 64)
+                .with_root_path(&root)
+                .with_subscriber_max_buffer_size(3)
+                .with_subscriber_max_borrowed_samples(2)
+                .with_max_loaned_samples(2);
+            let mut sub = TestSub::<2, 128>::open_or_create(&cfg, codec, TransportOrigin(207))
+                .map_err(|e| format!("sub: {e}"))?;
+            let mut pub_port = TestPub::<2, 128>::open_or_create(&cfg, codec, TransportOrigin(208))
+                .map_err(|e| format!("pub: {e}"))?;
+            pub_port
+                .update_connections()
+                .map_err(|e| format!("pub connect: {e}"))?;
+            sub.update_connections()
+                .map_err(|e| format!("sub connect: {e}"))?;
+
+            let tx_setup = RouteSetup::new(
+                AdmissionPath::DirectTrustedSealed,
+                RouteDirection::SendOnly,
+                1,
+                64,
+            )
+            .map_err(|e| format!("tx setup: {e}"))?;
+            let rx_setup = RouteSetup::new(
+                AdmissionPath::DirectTrustedSealed,
+                RouteDirection::ReceiveOnly,
+                1,
+                64,
+            )
+            .map_err(|e| format!("rx setup: {e}"))?;
+            let tx_route = pub_port
+                .prepare_tx(spec, tx_setup)
+                .map_err(|e| format!("prepare_tx: {e}"))?;
+            let rx_route = sub
+                .prepare_rx(spec, rx_setup)
+                .map_err(|e| format!("prepare_rx: {e}"))?;
+
+            assert_eq!(
+                sub.drain_profile(rx_route),
+                Ok(DrainProfile::BoundedCount { max_frames: 3 })
+            );
+
+            let make_msg = |body: &'static [u8]| -> Result<UMessage<'_>, String> {
+                Ok(UMessage::publish(
+                    TEST_UUID,
+                    TopicAddress::new(&topic).map_err(|e| format!("topic: {e:?}"))?,
+                )
+                .map_err(|e| format!("msg: {e}"))?
+                .with_payload(EncodingId(1), body))
+            };
+
+            let mark = sub.drain_mark();
+
+            // Empty poll before any frame arrives must not consume budget.
+            assert_eq!(sub.poll(rx_route, mark), Ok(None));
+
+            // Queue 3 frames (buffer capacity = 3), dequeue 1, then queue a 4th frame.
+            for body in [&b"mf-1"[..], &b"mf-2"[..], &b"mf-3"[..]] {
+                pub_port
+                    .send(tx_route, &make_msg(body)?, WireFormatId(1))
+                    .map_err(|e| format!("send {body:?}: {e}"))?;
+            }
+
+            let l1 = sub
+                .poll(rx_route, mark)
+                .map_err(|e| format!("poll 1: {e}"))?
+                .ok_or_else(|| String::from("expected mf-1"))?;
+            assert_eq!(sub.payload(&l1), Ok(Some(&b"mf-1"[..])));
+            assert_eq!(sub.release(l1), Ok(ReleaseOutcome::SharedRelinquished));
+
+            pub_port
+                .send(tx_route, &make_msg(b"mf-4")?, WireFormatId(1))
+                .map_err(|e| format!("send mf-4: {e}"))?;
+
+            for expected in [&b"mf-2"[..], &b"mf-3"[..]] {
+                let lease = sub
+                    .poll(rx_route, mark)
+                    .map_err(|e| format!("poll {expected:?}: {e}"))?
+                    .ok_or_else(|| format!("expected {expected:?}"))?;
+                assert_eq!(sub.payload(&lease), Ok(Some(expected)));
+                assert_eq!(sub.release(lease), Ok(ReleaseOutcome::SharedRelinquished));
+            }
+
+            // 3-frame budget is now spent while `mf-4` remains queued in SHM.
+            assert_eq!(sub.has_samples(), Ok(true));
+            assert_eq!(
+                sub.poll(rx_route, mark),
+                Ok(None),
+                "4th poll under exhausted 3-frame mark must return Ok(None)"
+            );
+            assert_eq!(
+                sub.has_samples(),
+                Ok(true),
+                "4th queued frame must remain untouched after budget exhaustion"
+            );
+
+            // A fresh mark delivers the queued 4th frame.
+            let fresh = sub.drain_mark();
+            let l4 = sub
+                .poll(rx_route, fresh)
+                .map_err(|e| format!("poll mf-4: {e}"))?
+                .ok_or_else(|| String::from("expected mf-4 under fresh mark"))?;
+            assert_eq!(sub.payload(&l4), Ok(Some(&b"mf-4"[..])));
+            assert_eq!(sub.release(l4), Ok(ReleaseOutcome::SharedRelinquished));
+            assert_eq!(sub.poll(rx_route, fresh), Ok(None));
+
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&root);
+        result
+    }
+
+    #[test]
+    fn drain_mark_eviction_installed_mark_enforces_exact_budget_on_second_poll(
+    ) -> Result<(), String> {
+        let root = temp_root("drain-evict-install");
+        let codec = TestAttrsCodec::default();
+        let topic = test_topic()?;
+        let spec = RouteSpec::new(&topic, None, WireFormatId(1));
+
+        let result = (|| -> Result<(), String> {
+            let cfg = ShmServiceConfig::new("uprotocol/v0/unit/drain_evict_install", 128, 64)
+                .with_root_path(&root)
+                .with_subscriber_max_buffer_size(1)
+                .with_subscriber_max_borrowed_samples(2)
+                .with_max_loaned_samples(2);
+            let mut sub = TestSub::<2, 128>::open_or_create(&cfg, codec, TransportOrigin(209))
+                .map_err(|e| format!("sub: {e}"))?;
+            let mut pub_port = TestPub::<2, 128>::open_or_create(&cfg, codec, TransportOrigin(210))
+                .map_err(|e| format!("pub: {e}"))?;
+            pub_port
+                .update_connections()
+                .map_err(|e| format!("pub connect: {e}"))?;
+            sub.update_connections()
+                .map_err(|e| format!("sub connect: {e}"))?;
+
+            let tx_setup = RouteSetup::new(
+                AdmissionPath::DirectTrustedSealed,
+                RouteDirection::SendOnly,
+                1,
+                64,
+            )
+            .map_err(|e| format!("tx setup: {e}"))?;
+            let rx_setup = RouteSetup::new(
+                AdmissionPath::DirectTrustedSealed,
+                RouteDirection::ReceiveOnly,
+                1,
+                64,
+            )
+            .map_err(|e| format!("rx setup: {e}"))?;
+            let tx_route = pub_port
+                .prepare_tx(spec, tx_setup)
+                .map_err(|e| format!("prepare_tx: {e}"))?;
+            let rx_route = sub
+                .prepare_rx(spec, rx_setup)
+                .map_err(|e| format!("prepare_rx: {e}"))?;
+
+            assert_eq!(
+                sub.drain_profile(rx_route),
+                Ok(DrainProfile::BoundedCount { max_frames: 1 })
+            );
+
+            let make_msg = |body: &'static [u8]| -> Result<UMessage<'_>, String> {
+                Ok(UMessage::publish(
+                    TEST_UUID,
+                    TopicAddress::new(&topic).map_err(|e| format!("topic: {e:?}"))?,
+                )
+                .map_err(|e| format!("msg: {e}"))?
+                .with_payload(EncodingId(1), body))
+            };
+
+            // Populate all `DRAIN_TRACK_CAP` (8) tracking slots without triggering eviction.
+            let mut first_mark = None;
+            for idx in 0..DRAIN_TRACK_CAP {
+                let mark = sub.drain_mark();
+                if first_mark.is_none() {
+                    first_mark = Some(mark);
+                }
+                pub_port
+                    .send(tx_route, &make_msg(b"seed")?, WireFormatId(1))
+                    .map_err(|e| format!("send seed {idx}: {e}"))?;
+                let lease = sub
+                    .poll(rx_route, mark)
+                    .map_err(|e| format!("poll seed {idx}: {e}"))?
+                    .ok_or_else(|| format!("expected seed frame {idx}"))?;
+                assert_eq!(sub.release(lease), Ok(ReleaseOutcome::SharedRelinquished));
+            }
+            let first_mark = first_mark.ok_or_else(|| String::from("missing first_mark"))?;
+            assert!(
+                sub.drain_windows.iter().all(Option::is_some),
+                "expected all {DRAIN_TRACK_CAP} drain tracking slots to be occupied"
+            );
+            assert_eq!(sub.retired_through, 0);
+
+            // Install the 9th mark via eviction of `first_mark` and spend its 1-frame budget.
+            let evicted_installer = sub.drain_mark();
+            pub_port
+                .send(tx_route, &make_msg(b"evict-1")?, WireFormatId(1))
+                .map_err(|e| format!("send evict-1: {e}"))?;
+            let l1 = sub
+                .poll(rx_route, evicted_installer)
+                .map_err(|e| format!("poll evict-1: {e}"))?
+                .ok_or_else(|| String::from("expected evict-1 under eviction-installed mark"))?;
+            assert_eq!(sub.payload(&l1), Ok(Some(&b"evict-1"[..])));
+            assert_eq!(sub.release(l1), Ok(ReleaseOutcome::SharedRelinquished));
+            assert_eq!(sub.retired_through, first_mark.0);
+
+            // Queue another frame: a second poll with the same eviction-installed mark MUST return
+            // `Ok(None)` and leave the queued frame untouched.
+            pub_port
+                .send(tx_route, &make_msg(b"evict-2")?, WireFormatId(1))
+                .map_err(|e| format!("send evict-2: {e}"))?;
+            assert_eq!(sub.has_samples(), Ok(true));
+            assert_eq!(
+                sub.poll(rx_route, evicted_installer),
+                Ok(None),
+                "second poll under eviction-installed 1-frame mark must return Ok(None)"
+            );
+            assert_eq!(
+                sub.poll(rx_route, first_mark),
+                Ok(None),
+                "evicted mark must remain retired"
+            );
+            assert_eq!(
+                sub.has_samples(),
+                Ok(true),
+                "queued frame must remain intact after eviction-installed mark exhaustion"
+            );
+
+            // A fresh mark delivers the queued frame.
+            let fresh = sub.drain_mark();
+            let l2 = sub
+                .poll(rx_route, fresh)
+                .map_err(|e| format!("poll evict-2: {e}"))?
+                .ok_or_else(|| String::from("expected evict-2 under fresh mark"))?;
+            assert_eq!(sub.payload(&l2), Ok(Some(&b"evict-2"[..])));
+            assert_eq!(sub.release(l2), Ok(ReleaseOutcome::SharedRelinquished));
+
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&root);
+        result
+    }
+
+    #[test]
     fn drain_mark_saturation_retires_inclusively_and_fails_closed() -> Result<(), String> {
         let root = temp_root("drain-sat-max");
         let codec = TestAttrsCodec::default();
