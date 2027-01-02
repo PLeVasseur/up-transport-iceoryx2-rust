@@ -847,10 +847,16 @@ impl Drop for PendingTxLoan {
 ///   delivered subscriber count is discarded, and full-queue discard (`BackpressureStrategy::DiscardData`
 ///   with `enable_safe_overflow = false`) or oldest-sample eviction (`enable_safe_overflow = true`)
 ///   can drop frames without error.
-/// - **Abrupt process kill (`SIGKILL`):** Nodes use `SignalHandlingMode::Disabled`, and this crate
-///   does not perform dead-node discovery or stale-resource cleanup. If the publisher process is
-///   killed abruptly while holding an unsent reservation, `Drop` does not execute, so unsent-slot
-///   and header volatile scrubbing does not run and external supervisor/OS cleanup is required.
+/// - **Abrupt process kill (`SIGKILL`):** Nodes use `SignalHandlingMode::Disabled` and
+///   `Config::default()`, which enables upstream `iceoryx2 0.11.0` automatic dead-node cleanup
+///   hooks on node creation, destruction, and service open (`cleanup_dead_nodes_on_creation`,
+///   `cleanup_dead_nodes_on_destruction`, `cleanup_dead_nodes_on_open = true`). No background
+///   supervisor thread runs inside this crate while ports remain idle/open, and this crate does
+///   not directly invoke `Node::list`, `DeadNodeView::blocking_remove_stale_resources`, or
+///   `DeadNodeView::try_remove_stale_resources`. If the publisher process is killed abruptly
+///   while holding an unsent reservation, `Drop` does not execute, so unsent-slot and header
+///   volatile scrubbing does not run and external supervisor/OS cleanup is required while ports
+///   remain open.
 /// - **Distinct `TransportOrigin`:** Callers must assign a distinct [`TransportOrigin`] to each
 ///   publisher and subscriber instance; duplicate origins cannot distinguish tokens passed to the
 ///   wrong port.
@@ -1512,9 +1518,15 @@ impl<const MAX_META: usize, const TOKEN_CAP: usize, const TRACE_CAP: usize> Drop
 ///   (`force_update_connections`), incurring upstream connection-setup heap allocations and POSIX
 ///   SHM segment opens/mappings; any subsequent publisher attachment or reconnection repeats
 ///   connection setup on the next poll.
-/// - **Abrupt process kill (`SIGKILL`):** Nodes use `SignalHandlingMode::Disabled`, and this crate
-///   performs neither dead-node detection nor stale-resource cleanup; external supervisor or OS
-///   lifecycle recovery is required after an ungraceful publisher or subscriber crash.
+/// - **Abrupt process kill (`SIGKILL`):** Nodes use `SignalHandlingMode::Disabled` and
+///   `Config::default()`, which enables upstream `iceoryx2 0.11.0` automatic dead-node cleanup
+///   hooks on node creation, destruction, and service open (`cleanup_dead_nodes_on_creation`,
+///   `cleanup_dead_nodes_on_destruction`, `cleanup_dead_nodes_on_open = true`). No background
+///   supervisor thread runs inside this crate while ports remain idle/open, and this crate does
+///   not directly invoke `Node::list`, `DeadNodeView::blocking_remove_stale_resources`, or
+///   `DeadNodeView::try_remove_stale_resources`; external supervisor or OS lifecycle recovery
+///   is required to reclaim stale resources promptly while ports stay open after an ungraceful
+///   publisher or subscriber crash.
 /// - **Distinct `TransportOrigin`:** Callers must assign a distinct [`TransportOrigin`] to each
 ///   publisher and subscriber instance.
 pub struct Iceoryx2ShmSubscriber<

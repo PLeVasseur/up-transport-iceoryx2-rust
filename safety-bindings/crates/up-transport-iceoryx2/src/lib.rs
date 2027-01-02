@@ -48,11 +48,16 @@
 //!   upstream connection-setup allocations and POSIX SHM segment opens/mappings. Any later peer
 //!   attachment or reconnection repeats connection setup on the next commit or poll.
 //! - **Abrupt process-kill (`SIGKILL`) AoU:** Nodes are opened with
-//!   `SignalHandlingMode::Disabled`, and this crate does not perform dead-node detection or
-//!   stale-resource cleanup (`Node::list` / `DeadNodeView::remove_stale_resources`). On abrupt
-//!   termination (`SIGKILL` / crash), Rust `Drop` does not run, so unsent-loan volatile scrubbing
-//!   does not execute and stale SHM segments, loaned/borrowed slots, and root-path files require
-//!   external supervisor or OS lifecycle recovery.
+//!   `SignalHandlingMode::Disabled` and `Config::default()`, which enables upstream
+//!   `iceoryx2 0.11.0` automatic dead-node cleanup hooks on node creation, destruction, and
+//!   service open (`cleanup_dead_nodes_on_creation`, `cleanup_dead_nodes_on_destruction`,
+//!   `cleanup_dead_nodes_on_open = true`). However, no background supervisor thread runs inside
+//!   this crate while ports remain idle/open, and this crate does not directly invoke
+//!   `Node::list`, `DeadNodeView::blocking_remove_stale_resources`, or
+//!   `DeadNodeView::try_remove_stale_resources`. On abrupt termination (`SIGKILL` / crash),
+//!   Rust `Drop` does not run, so unsent-loan volatile scrubbing does not execute and stale SHM
+//!   segments, loaned/borrowed slots, and root-path files require a subsequent node/service
+//!   lifecycle event or external supervisor/OS lifecycle recovery.
 //! - **Distinct `TransportOrigin` caller AoU:** Assigning a distinct
 //!   [`up_core::frame::TransportOrigin`] to every [`Iceoryx2ShmPublisher`] and
 //!   [`Iceoryx2ShmSubscriber`] instance is a caller assumption of use; duplicate origins cannot
