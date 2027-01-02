@@ -884,7 +884,7 @@ impl<
 {
     fn drop(&mut self) {
         self.attrs_scratch.clear();
-        self.meta_scratch.fill(0);
+        volatile_zero_bytes(&mut self.meta_scratch);
     }
 }
 
@@ -1180,7 +1180,7 @@ where
                     self.attrs_scratch.clear();
                     return Err(UStatusCode::RESOURCE_EXHAUSTED);
                 }
-                self.meta_scratch.fill(0);
+                volatile_zero_bytes(&mut self.meta_scratch);
                 let encoded_res = self
                     .codec
                     .encode(&self.attrs_scratch, &mut self.meta_scratch);
@@ -1188,26 +1188,26 @@ where
                 let written_len = match encoded_res {
                     Ok(len) => len,
                     Err(code) => {
-                        self.meta_scratch.fill(0);
+                        volatile_zero_bytes(&mut self.meta_scratch);
                         return Err(fail_closed_status(code));
                     }
                 };
                 if written_len == 0 || written_len > MAX_META {
-                    self.meta_scratch.fill(0);
+                    volatile_zero_bytes(&mut self.meta_scratch);
                     return Err(UStatusCode::INTERNAL);
                 }
                 let Ok(written_u32) = u32::try_from(written_len) else {
-                    self.meta_scratch.fill(0);
+                    volatile_zero_bytes(&mut self.meta_scratch);
                     return Err(UStatusCode::OUT_OF_RANGE);
                 };
                 if let Some(max_meta) = setup.max_metadata_len() {
                     if written_u32 > max_meta {
-                        self.meta_scratch.fill(0);
+                        volatile_zero_bytes(&mut self.meta_scratch);
                         return Err(UStatusCode::OUT_OF_RANGE);
                     }
                 }
                 if written_len > self.limits.max_metadata_len {
-                    self.meta_scratch.fill(0);
+                    volatile_zero_bytes(&mut self.meta_scratch);
                     return Err(UStatusCode::OUT_OF_RANGE);
                 }
                 written_len
@@ -1304,7 +1304,7 @@ where
             ))
         })();
 
-        self.meta_scratch.fill(0);
+        volatile_zero_bytes(&mut self.meta_scratch);
         result
     }
 
@@ -1399,10 +1399,10 @@ where
             // `[payload_end..region_len)` prior to publication handoff.
             let bytes = sample.payload_mut();
             if let Some(gap) = bytes.get_mut(loan.metadata_len..loan.payload_offset) {
-                gap.fill(0);
+                volatile_zero_bytes(gap);
             }
             if let Some(tail) = bytes.get_mut(payload_end..) {
-                tail.fill(0);
+                volatile_zero_bytes(tail);
             }
             *sample.user_header_mut() = WireShmHeader(header);
         }
@@ -1462,7 +1462,7 @@ impl<const MAX_META: usize, const TOKEN_CAP: usize, const TRACE_CAP: usize> Drop
 {
     fn drop(&mut self) {
         self.meta.clear();
-        self.raw_meta.fill(0);
+        volatile_zero_bytes(&mut self.raw_meta);
         self.payload_ptr = core::ptr::null();
     }
 }
@@ -1964,12 +1964,13 @@ where
         }
 
         let mut attrs = UAttributes::<TOKEN_CAP, TRACE_CAP>::empty_raw();
-        let meta_slice = raw_meta
-            .get(..layout.metadata_len)
-            .ok_or(UStatusCode::INTERNAL)?;
+        let Some(meta_slice) = raw_meta.get(..layout.metadata_len) else {
+            volatile_zero_bytes(&mut raw_meta);
+            return Err(UStatusCode::INTERNAL);
+        };
         if self.codec.decode_into(meta_slice, &mut attrs).is_err() {
             attrs.clear();
-            raw_meta.fill(0);
+            volatile_zero_bytes(&mut raw_meta);
             return Err(UStatusCode::DATA_LOSS);
         }
 
@@ -1980,13 +1981,13 @@ where
             None
         } else {
             attrs.clear();
-            raw_meta.fill(0);
+            volatile_zero_bytes(&mut raw_meta);
             return Err(UStatusCode::DATA_LOSS);
         };
 
         if attrs.validate(payload_present).is_err() {
             attrs.clear();
-            raw_meta.fill(0);
+            volatile_zero_bytes(&mut raw_meta);
             return Err(UStatusCode::DATA_LOSS);
         }
 
@@ -1996,7 +1997,7 @@ where
         });
         if !route_matches {
             attrs.clear();
-            raw_meta.fill(0);
+            volatile_zero_bytes(&mut raw_meta);
             return Err(UStatusCode::DATA_LOSS);
         }
 
@@ -2004,12 +2005,12 @@ where
             let raw_extent = region_len.saturating_sub(layout.payload_offset);
             let Ok(extent_u32) = u32::try_from(raw_extent) else {
                 attrs.clear();
-                raw_meta.fill(0);
+                volatile_zero_bytes(&mut raw_meta);
                 return Err(UStatusCode::DATA_LOSS);
             };
             if payload_addr.checked_add(raw_extent).is_none() {
                 attrs.clear();
-                raw_meta.fill(0);
+                volatile_zero_bytes(&mut raw_meta);
                 return Err(UStatusCode::DATA_LOSS);
             }
             // SAFETY: `layout.payload_offset <= layout.payload_end <= region_len <= MAX_LAYOUT_SIZE`
@@ -2020,7 +2021,7 @@ where
             let ptr = unsafe { region_ptr.add(layout.payload_offset) };
             if ptr.is_null() || ptr.addr() != payload_addr {
                 attrs.clear();
-                raw_meta.fill(0);
+                volatile_zero_bytes(&mut raw_meta);
                 return Err(UStatusCode::DATA_LOSS);
             }
             (ptr, payload_addr, extent_u32)
@@ -2039,7 +2040,7 @@ where
         };
         if !evidence.is_valid() {
             attrs.clear();
-            raw_meta.fill(0);
+            volatile_zero_bytes(&mut raw_meta);
             return Err(UStatusCode::DATA_LOSS);
         }
 
@@ -2047,7 +2048,7 @@ where
         {
             Ok(fm) => fm,
             Err(_) => {
-                raw_meta.fill(0);
+                volatile_zero_bytes(&mut raw_meta);
                 return Err(UStatusCode::DATA_LOSS);
             }
         };
