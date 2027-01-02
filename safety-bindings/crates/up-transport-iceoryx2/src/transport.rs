@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Single-worker `Iceoryx2ShmPublisher` (`up_core::Tx`) and `Iceoryx2ShmSubscriber`
-//! (`up_core::Rx`) over `iceoryx2::service::ipc::Service` dynamic `[u8]` slices with
-//! [`UProtocolShmHeader`].
+//! (`up_core::Rx`) over `iceoryx2::service::ipc::Service`: publishers loan `[u8]` with
+//! [`UProtocolShmHeader`], and subscribers open wire-compatible `[AtomicByte]` with
+//! `AtomicShmHeader` so `SourceAccess` routes never form `&[u8]` or `&UProtocolShmHeader` over
+//! writer-writable shared memory while `Held` routes remain zero-copy.
 
 use core::alloc::Layout;
 use core::cell::Cell;
 use core::fmt;
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::{compiler_fence, fence, Ordering};
 
 use iceoryx2::config::Config;
 use iceoryx2::node::{Node, NodeBuilder};
@@ -17,6 +19,7 @@ use iceoryx2::port::update_connections::UpdateConnections;
 use iceoryx2::port::{DegradationAction, LoanError, ReceiveError, SendError};
 use iceoryx2::prelude::{
     ipc, Alignment, AllocationStrategy, Path, SemanticString, ServiceName, SignalHandlingMode,
+    ZeroCopySend,
 };
 use iceoryx2::sample::Sample;
 use iceoryx2::sample_mut::SampleMut;
@@ -35,7 +38,7 @@ use up_core::lease::{LeaseError, ReleaseOutcome, RxLease, TxReservation};
 use up_core::{Rx, Tx, UAttributes, UStatusCode, UUri, WireCodec};
 
 use crate::error::TransportError;
-use crate::header::UProtocolShmHeader;
+use crate::header::{AtomicByte, AtomicShmHeader, UProtocolShmHeader};
 
 /// Maximum valid Rust `Layout` byte size (`isize::MAX` as `usize` without signed casts).
 const MAX_LAYOUT_SIZE: usize = isize::MAX.unsigned_abs();
@@ -219,31 +222,31 @@ fn volatile_zero_header(header: &mut UProtocolShmHeader) {
 }
 
 /// Copies `dst.len()` contiguous bytes starting at `src` into `dst` using byte-wise
-/// `core::ptr::read_volatile` loads followed by `compiler_fence(Ordering::Acquire)`.
+/// `AtomicU8::load(Ordering::Relaxed)` loads followed by `core::sync::atomic::fence(Ordering::Acquire)`.
 ///
-/// Note: volatile reads prevent compiler elision or re-reading after copy-out, but do not
-/// provide inter-process synchronization against a concurrently mutating untrusted writer.
+/// Never constructs `&[u8]` over shared memory.
 ///
 /// # Safety
-/// `src` must be valid for reads of `dst.len()` contiguous bytes within one live allocation for
-/// the duration of this call.
+/// `src` must be valid for atomic reads of `dst.len()` contiguous [`AtomicByte`] cells within
+/// one live allocation for the duration of this call.
 #[inline(never)]
 #[allow(unsafe_code)]
 #[deny(unsafe_op_in_unsafe_fn)]
-unsafe fn volatile_copy_out(src: *const u8, dst: &mut [u8]) {
+unsafe fn atomic_copy_out(src: *const AtomicByte, dst: &mut [u8]) {
     let mut i = 0usize;
     while i < dst.len() {
         // SAFETY: `i < dst.len()`, so `src.add(i)` stays within the caller-valid range with
         // original pointer provenance intact.
-        let byte_ptr = unsafe { src.add(i) };
-        // SAFETY: `byte_ptr` is valid for a 1-byte volatile read.
-        let byte = unsafe { core::ptr::read_volatile(byte_ptr) };
+        let cell_ptr = unsafe { src.add(i) };
+        // SAFETY: `cell_ptr` points to a live `AtomicByte` (`#[repr(transparent)]` over
+        // `AtomicU8`, alignment 1) valid for a relaxed atomic load.
+        let byte = unsafe { (*cell_ptr).load_relaxed() };
         if let Some(slot) = dst.get_mut(i) {
             *slot = byte;
         }
         i = i.wrapping_add(1);
     }
-    compiler_fence(Ordering::Acquire);
+    fence(Ordering::Acquire);
 }
 
 /// Checked power-of-two upward alignment mirroring `iceoryx2_bb_elementary::math::align`.
@@ -715,11 +718,13 @@ impl<'a> ShmServiceConfig<'a> {
     }
 }
 
-type ShmServiceFactory = PortFactory<ipc::Service, [u8], UProtocolShmHeader>;
+type OpenedService<P, H> = (Node<ipc::Service>, PortFactory<ipc::Service, [P], H>, usize);
 
-fn open_service(
-    config: &ShmServiceConfig<'_>,
-) -> Result<(Node<ipc::Service>, ShmServiceFactory, usize), TransportError> {
+fn open_service<P, H>(config: &ShmServiceConfig<'_>) -> Result<OpenedService<P, H>, TransportError>
+where
+    P: ZeroCopySend + fmt::Debug,
+    H: ZeroCopySend + fmt::Debug,
+{
     let max_frame_bytes = config.validate()?;
 
     let mut iox_config = Config::default();
@@ -742,16 +747,27 @@ fn open_service(
 
     let service = node
         .service_builder(&service_name)
-        .publish_subscribe::<[u8]>()
-        .user_header::<UProtocolShmHeader>()
+        .publish_subscribe::<[P]>()
+        .user_header::<H>()
         .payload_alignment(alignment)
         .max_publishers(config.max_publishers)
         .max_subscribers(config.max_subscribers)
         .subscriber_max_buffer_size(config.subscriber_max_buffer_size)
         .subscriber_max_borrowed_samples(config.subscriber_max_borrowed_samples)
+        .history_size(0)
         .enable_safe_overflow(config.enable_safe_overflow)
         .open_or_create()
         .map_err(|_| TransportError::ServiceOpenOrCreateFailed)?;
+
+    // Fail closed if an externally created service enables history: `iceoryx2`'s
+    // `open_or_create` enforces `.history_size(0)` only as a lower bound (`existing >= 0`), so
+    // an existing service with `history_size > 0` would otherwise deliver pre-open frames to a
+    // newly attached subscriber.
+    if service.static_config().history_size() != 0 {
+        return Err(TransportError::InvalidConfig(
+            "existing service history_size must be 0",
+        ));
+    }
 
     // Check the effective opened-service message layout before any port creation, since an
     // existing service may enforce a larger alignment than the caller requested.
@@ -815,8 +831,24 @@ impl Drop for PendingTxLoan {
 /// implementing [`up_core::Tx`].
 ///
 /// Uses a static preallocated data segment (`AllocationStrategy::Static`), non-blocking
-/// backpressure (`BackpressureStrategy::DiscardData`), a fail-closed degradation handler, and a
-/// fixed-capacity (`SLOTS`) reservation table with zero heap allocation on the hot path.
+/// backpressure (`BackpressureStrategy::DiscardData`), a fail-closed degradation handler,
+/// `history_size == 0` enforcement, and a fixed-capacity (`SLOTS`) reservation table.
+///
+/// # Allocation, Handoff, and Origin Assumptions of Use
+///
+/// - **Warm-connection hot path:** Zero heap allocation on the transmit hot path holds once
+///   subscriber connections are established. The first [`Tx::commit`] after a subscriber attaches
+///   without an explicit [`Self::update_connections`] warmup incurs upstream `iceoryx2 0.11.0`
+///   connection-setup allocations (41 allocator calls observed); any later subscriber attach
+///   repeats connection setup on the next commit.
+/// - **Handoff acceptance vs. delivery:** [`Tx::commit`] returning `Ok(())` indicates handoff
+///   acceptance by `SampleMut::send`, not lossless delivery or a zero-drop guarantee. The
+///   delivered subscriber count is discarded, and full-queue discard (`BackpressureStrategy::DiscardData`
+///   with `enable_safe_overflow = false`) or oldest-sample eviction (`enable_safe_overflow = true`)
+///   can drop frames without error.
+/// - **Distinct `TransportOrigin`:** Callers must assign a distinct [`TransportOrigin`] to each
+///   publisher and subscriber instance; duplicate origins cannot distinguish tokens passed to the
+///   wrong port.
 pub struct Iceoryx2ShmPublisher<
     const SLOTS: usize,
     const MAX_META: usize,
@@ -903,7 +935,7 @@ impl<
             ));
         }
 
-        let (node, service, max_frame_bytes) = open_service(config)?;
+        let (node, service, max_frame_bytes) = open_service::<u8, UProtocolShmHeader>(config)?;
         // Re-validate the effective chunk and static data segment layout against the opened
         // service's static config before calling `publisher_builder().create()`, which invokes
         // `MessageTypeDetails::chunk_layout` (`Layout::from_size_align_unchecked`) and static
@@ -1403,9 +1435,11 @@ struct DrainWindow {
 
 struct LiveRxLoan<const MAX_META: usize, const TOKEN_CAP: usize, const TRACE_CAP: usize> {
     // Keeps the `iceoryx2` borrowed SHM chunk mapped and pinned until release or subscriber drop.
-    // Neither `Rx::copy_payload_into` nor `Rx::payload` calls `Sample::payload()`,
-    // `Sample::header()`, or `Sample::user_header()` after `Rx::poll` validation.
-    _sample: Sample<ipc::Service, [u8], UProtocolShmHeader>,
+    // Typed over `[AtomicByte]` + `AtomicShmHeader` (`!Freeze`) so `SourceAccess` routes never
+    // form `&[u8]` or `&UProtocolShmHeader` over writer-writable shared memory. Neither
+    // `Rx::copy_payload_into` nor `Rx::payload` calls `Sample::payload()`, `Sample::header()`,
+    // or `Sample::user_header()` after `Rx::poll` validation.
+    _sample: Sample<ipc::Service, [AtomicByte], AtomicShmHeader>,
     generation: u64,
     access_class: LoanAccessClass,
     meta: FrameMeta<TOKEN_CAP, TRACE_CAP>,
@@ -1414,7 +1448,7 @@ struct LiveRxLoan<const MAX_META: usize, const TOKEN_CAP: usize, const TRACE_CAP
     // Poll-validated raw payload base pointer (`region.as_ptr().add(payload_offset)` when
     // `payload_present`, null otherwise). Valid for reads of `payload_len <= payload_extent`
     // bytes while `_sample` remains live.
-    payload_ptr: *const u8,
+    payload_ptr: *const AtomicByte,
     payload_len: usize,
     initialized_len: u32,
     payload_extent: u32,
@@ -1435,20 +1469,28 @@ impl<const MAX_META: usize, const TOKEN_CAP: usize, const TRACE_CAP: usize> Drop
 /// Single-worker (`!Send`, `!Sync`) shared-memory subscriber backed by `iceoryx2 = "=0.11.0"`
 /// implementing [`up_core::Rx`].
 ///
-/// Enforces all ordered `v0` [`UProtocolShmHeader`] Checks 0..7 over a volatile 40-byte header
-/// snapshot, checks actual runtime payload pointer alignment, preserves original wire-encoded
-/// metadata bytes per live lease, enforces a monotonic non-resetting
-/// [`DrainProfile::BoundedCount`] budget per [`DrainMark`], refuses direct `&[u8]` payload
-/// borrows on [`LoanAccessClass::SourceAccess`] routes, performs slice-free volatile byte-by-byte
-/// copy-out from the poll-validated raw pointer in [`Rx::copy_payload_into`], drains up to
+/// Opens the wire-compatible `[AtomicByte]` + `AtomicShmHeader` subscriber view against stock `v0`
+/// (`[u8]` + [`UProtocolShmHeader`]) publishers, refuses existing services with `history_size != 0`,
+/// enforces all ordered `v0` Checks 0..7 over an atomic 40-byte header snapshot, checks actual
+/// runtime payload pointer alignment, preserves original wire-encoded metadata bytes per live
+/// lease, enforces a monotonic non-resetting [`DrainProfile::BoundedCount`] budget per
+/// [`DrainMark`], keeps [`LoanAccessClass::Held`] routes zero-copy via [`Rx::payload`], refuses
+/// direct `&[u8]` payload borrows on [`LoanAccessClass::SourceAccess`] routes while copying out
+/// exclusively via `AtomicU8::load(Ordering::Relaxed)` + `fence(Ordering::Acquire)`, drains up to
 /// `max_publishers * buffer_size` unread frames on [`Rx::retire_rx`] (stopping on `Ok(None)` or
 /// borrow-limit saturation when live leases remain held), and honestly reports
 /// [`ReleaseOutcome::SharedRelinquished`] on [`Rx::release`].
 ///
-/// Residual upstream `iceoryx2 0.11.0` observation boundary: inside [`Rx::poll`], stock
-/// `Sample` keeps `chunk` `pub(crate)` and still forms one transient `&[u8]`, one
-/// `&UProtocolShmHeader`, and one `&Header` per arrival; concurrent-writer (`SourceAccess`)
-/// soundness against a maliciously mutating writer during `poll` remains an explicit AoU boundary.
+/// # Residual Control-Plane and Origin Assumptions of Use
+///
+/// - **Trusted middleware control plane:** Typing the subscriber over `[AtomicByte]` +
+///   `AtomicShmHeader` eliminates transient `&[u8]` and `&UProtocolShmHeader` references over
+///   payload and 40-byte user-header bytes on `SourceAccess` routes. Stock `iceoryx2 = "=0.11.0"`'s
+///   control plane (`submission_queue` offsets, segment address translation, allocator metadata,
+///   and non-atomic `&PublishSubscribeHeader` / `Header::number_of_elements`) still requires a
+///   trusted middleware control plane.
+/// - **Distinct `TransportOrigin`:** Callers must assign a distinct [`TransportOrigin`] to each
+///   publisher and subscriber instance.
 pub struct Iceoryx2ShmSubscriber<
     const SLOTS: usize,
     const MAX_META: usize,
@@ -1459,7 +1501,7 @@ pub struct Iceoryx2ShmSubscriber<
     // Field drop order is safety-relevant: drop live borrowed samples BEFORE dropping the
     // subscriber port, and drop the subscriber port BEFORE dropping the node.
     loans: [Option<LiveRxLoan<MAX_META, TOKEN_CAP, TRACE_CAP>>; SLOTS],
-    subscriber: Subscriber<ipc::Service, [u8], UProtocolShmHeader>,
+    subscriber: Subscriber<ipc::Service, [AtomicByte], AtomicShmHeader>,
     _node: Node<ipc::Service>,
     codec: C,
     origin: TransportOrigin,
@@ -1519,7 +1561,8 @@ impl<
             ));
         }
 
-        let (node, service, _max_frame_bytes) = open_service(config)?;
+        let (node, service, _max_frame_bytes) =
+            open_service::<AtomicByte, AtomicShmHeader>(config)?;
         let max_publishers = service.static_config().max_publishers().max(1);
         let subscriber = service
             .subscriber_builder()
@@ -1802,36 +1845,23 @@ where
             win.remaining = win.remaining.saturating_sub(1);
         }
 
-        // Check 0: header storage extent and 8-byte alignment, followed by a single volatile
-        // 40-byte copy-out into a local 8-byte-aligned buffer so the compiler cannot re-fetch
-        // header fields from shared memory across validation and copy-out.
-        // Residual upstream `iceoryx2 0.11.0` boundary: `Sample::chunk` is `pub(crate)`, so
-        // `sample.user_header()` still forms one transient `&UProtocolShmHeader` per arrival.
-        #[repr(C, align(8))]
-        struct AlignedHeaderBuf([u8; crate::header::HEADER_SIZE]);
-
-        let mut raw_header = AlignedHeaderBuf([0u8; crate::header::HEADER_SIZE]);
-        {
-            let header_ref = sample.user_header();
-            let header_ptr = core::ptr::from_ref(header_ref).cast::<u8>();
-            let header_base = header_ptr.addr();
+        // Check 0: header storage extent and 8-byte alignment, followed by a single atomic
+        // 40-byte copy-out via `AtomicShmHeader::snapshot_bytes` (`AtomicU8::load(Relaxed)` +
+        // `fence(Acquire)`). Never constructs `&UProtocolShmHeader` or `&[u8]` over shared memory.
+        let raw_header = {
+            let header_ref: &AtomicShmHeader = sample.user_header();
+            let header_base = core::ptr::from_ref(header_ref).addr();
             UProtocolShmHeader::validate_header_storage(header_base, crate::header::HEADER_SIZE)
                 .map_err(|_| UStatusCode::DATA_LOSS)?;
-            // SAFETY: `header_ref` points to a live 40-byte `UProtocolShmHeader` (`HEADER_SIZE ==
-            // size_of::<UProtocolShmHeader>()`) in the mapped SHM chunk and `raw_header.0` is a
-            // uniquely borrowed local 40-byte buffer.
-            #[allow(unsafe_code)]
-            unsafe {
-                volatile_copy_out(header_ptr, &mut raw_header.0);
-            }
-        }
-        let header = UProtocolShmHeader::from_native_bytes(&raw_header.0)
+            header_ref.snapshot_bytes()
+        };
+        let header = UProtocolShmHeader::from_native_bytes(&raw_header)
             .map_err(|_| UStatusCode::DATA_LOSS)?;
 
         // Checks 1..6a: validate the snapshotted header fields and peer-supplied element count
         // BEFORE calling `sample.payload()`.
-        // Residual upstream `iceoryx2 0.11.0` boundary: `sample.header()` forms one transient
-        // `&Header` per arrival.
+        // Residual trusted control-plane AoU: stock `iceoryx2 = "=0.11.0"` `sample.header()`
+        // returns a plain non-atomic `&PublishSubscribeHeader`.
         let raw_elements = sample.header().number_of_elements();
         let (layout, slice_len) = header
             .validate_header_and_extent_raw(raw_elements, &self.limits)
@@ -1856,16 +1886,12 @@ where
             u32::try_from(layout.payload_len).map_err(|_| UStatusCode::DATA_LOSS)?;
         let payload_align = u32::try_from(layout.alignment).map_err(|_| UStatusCode::DATA_LOSS)?;
 
-        // Residual upstream `iceoryx2 0.11.0` observation boundary (poll only):
-        // `Sample<ipc::Service, [u8], UProtocolShmHeader>` keeps `chunk` `pub(crate)` and
-        // exposes no slice-free raw pointer method (`iceoryx2/src/sample.rs:116-124,186-188`).
-        // This single scoped `sample.payload()` call forms one transient `&[u8]` per arrival to
-        // extract `(region_ptr, region_len)` and immediately drops the slice reference. Metadata
-        // is copied out via `volatile_copy_out`, and `LiveRxLoan` caches the validated raw
-        // payload base pointer + extent so neither `Rx::copy_payload_into` nor `Rx::payload` ever
+        // `sample.payload()` returns `&[AtomicByte]` (`!Freeze`), never `&[u8]`. Extract
+        // `(region_ptr, region_len)` once and cache the validated `*const AtomicByte` payload
+        // pointer in `LiveRxLoan` so neither `Rx::copy_payload_into` nor `Rx::payload` ever
         // calls `sample.payload()`, `sample.header()`, or `sample.user_header()` again.
         let (region_ptr, region_len) = {
-            let region = sample.payload();
+            let region: &[AtomicByte] = sample.payload();
             (region.as_ptr(), region.len())
         };
         if region_len != slice_len || region_len < layout.payload_end {
@@ -1892,10 +1918,11 @@ where
             .get_mut(..layout.metadata_len)
             .ok_or(UStatusCode::DATA_LOSS)?;
         // SAFETY: `layout.metadata_len <= layout.payload_end <= region_len`, so `region_ptr`
-        // is valid for `layout.metadata_len` contiguous byte reads while `sample` stays live.
+        // is valid for `layout.metadata_len` contiguous `AtomicByte` loads while `sample` stays
+        // live.
         #[allow(unsafe_code)]
         unsafe {
-            volatile_copy_out(region_ptr, dst_meta);
+            atomic_copy_out(region_ptr, dst_meta);
         }
 
         let mut attrs = UAttributes::<TOKEN_CAP, TRACE_CAP>::empty_raw();
@@ -2054,12 +2081,15 @@ where
         {
             return Err(UStatusCode::INTERNAL);
         }
-        // SAFETY: `loan.access_class` is `LoanAccessClass::Held` (trusted/sealed route),
-        // `loan.payload_ptr` was validated in `poll` as non-null and aligned within the live SHM
-        // chunk pinned by `loan._sample` for at least `loan.payload_len <= validated_extent <=
-        // MAX_LAYOUT_SIZE` bytes, and `&self` keeps `loan._sample` alive for the returned slice.
+        // SAFETY: `loan.access_class` is `LoanAccessClass::Held` (trusted/sealed route with no
+        // concurrent writes after handoff), `AtomicByte` is `#[repr(transparent)]` over
+        // `AtomicU8` (size 1, align 1, layout-identical to `u8`), `loan.payload_ptr` was validated
+        // in `poll` as non-null and aligned within the live SHM chunk pinned by `loan._sample` for
+        // at least `loan.payload_len <= validated_extent <= MAX_LAYOUT_SIZE` bytes, and `&self`
+        // keeps `loan._sample` alive for the returned zero-copy `&[u8]` slice.
         #[allow(unsafe_code)]
-        let slice = unsafe { core::slice::from_raw_parts(loan.payload_ptr, loan.payload_len) };
+        let slice =
+            unsafe { core::slice::from_raw_parts(loan.payload_ptr.cast::<u8>(), loan.payload_len) };
         Ok(Some(slice))
     }
 
@@ -2086,17 +2116,33 @@ where
         {
             return Err(UStatusCode::INTERNAL);
         }
-        // Copy strictly from the poll-validated raw payload pointer via byte-wise
-        // `core::ptr::read_volatile` + `compiler_fence(Ordering::Acquire)`.
-        // Forms zero shared slices and never calls `Sample::payload()`, `Sample::header()`, or
-        // `Sample::user_header()`, so peer mutations to the chunk element count after `poll`
-        // cannot affect copy-out.
-        // SAFETY: `loan.payload_ptr` was validated in `poll` to point to at least
-        // `loan.payload_len <= validated_extent` readable bytes within the live SHM chunk pinned
-        // by `loan._sample`, and `target` is uniquely borrowed with length `loan.payload_len`.
-        #[allow(unsafe_code)]
-        unsafe {
-            volatile_copy_out(loan.payload_ptr, target);
+        match loan.access_class {
+            LoanAccessClass::SourceAccess => {
+                // Copy strictly from the poll-validated `*const AtomicByte` pointer via byte-wise
+                // `AtomicU8::load(Ordering::Relaxed)` + `fence(Ordering::Acquire)`. Forms zero
+                // `&[u8]` slices over shared memory and never calls `Sample::payload()`,
+                // `Sample::header()`, or `Sample::user_header()`.
+                // SAFETY: `loan.payload_ptr` was validated in `poll` to point to at least
+                // `loan.payload_len <= validated_extent` readable `AtomicByte` cells within the
+                // live SHM chunk pinned by `loan._sample`, and `target` is uniquely borrowed with
+                // length `loan.payload_len`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    atomic_copy_out(loan.payload_ptr, target);
+                }
+            }
+            LoanAccessClass::Held => {
+                // SAFETY: `loan.access_class` is `LoanAccessClass::Held` (trusted/sealed route
+                // with no concurrent writes after handoff), `loan.payload_ptr` was validated in
+                // `poll` to point to at least `loan.payload_len <= validated_extent` readable
+                // bytes within the live SHM chunk pinned by `loan._sample`, and `target` is
+                // uniquely borrowed with length `loan.payload_len`.
+                #[allow(unsafe_code)]
+                let src = unsafe {
+                    core::slice::from_raw_parts(loan.payload_ptr.cast::<u8>(), loan.payload_len)
+                };
+                target.copy_from_slice(src);
+            }
         }
         Ok(Some(loan.payload_len))
     }
@@ -2122,9 +2168,10 @@ where
         let Some(entry) = self.loans.get_mut(idx) else {
             return Err(LeaseError::consumed(UStatusCode::INTERNAL));
         };
-        if entry.take().is_none() {
+        if entry.is_none() {
             return Err(LeaseError::consumed(UStatusCode::INTERNAL));
         }
+        *entry = None;
         // Stock `iceoryx2::sample::Sample::drop` relinquishes our read-only shared view without
         // scrubbing shared memory or confirming physical return-queue reclamation.
         Ok(ReleaseOutcome::SharedRelinquished)
@@ -2142,7 +2189,7 @@ mod tests {
     use std::vec;
     use up_core::frame::{AdmissionPath, PayloadSizing};
     use up_core::lease::{CommitExposure, SettledCommitError};
-    use up_core::status::FaultClass;
+    use up_core::status::{FaultClass, NonZeroStatusCode};
     use up_core::{
         AuthorityName, EncodingId, EntityId, RouteDirection, TopicAddress, UAttributesRef,
         UMessage, UMessageType, UUID,
@@ -2662,7 +2709,7 @@ mod tests {
             assert!(tiny.iter().all(|&b| b == 0xA5));
         }
 
-        // Forward opaque metadata + volatile-copied payload into egress Tx slot.
+        // Forward opaque metadata + copied payload into egress Tx slot.
         let reservation = match egress.reserve(egress_route, &meta, raw_meta) {
             Ok(res) => res,
             Err(status) => {
@@ -3080,7 +3127,7 @@ mod tests {
 
             let caller_quarter_cfg =
                 ShmServiceConfig::new(svc_quarter_name, 1, 0).with_root_path(&root);
-            assert!(open_service(&caller_quarter_cfg).is_ok());
+            assert!(open_service::<u8, UProtocolShmHeader>(&caller_quarter_cfg).is_ok());
             assert!(matches!(
                 TestPub::<2, 64>::open_or_create(&caller_quarter_cfg, codec, TransportOrigin(1)),
                 Err(TransportError::InvalidConfig(_))
@@ -3768,7 +3815,7 @@ mod tests {
 
     #[test]
     fn commit_exposure_uncertain_mapping_preserves_integrity_and_forbids_retry() {
-        for (err, expected_status) in [
+        for (err, expected_raw_status) in [
             (SendError::ConnectionCorrupted, UStatusCode::DATA_LOSS),
             (SendError::UnableToDeliver, UStatusCode::UNAVAILABLE),
             (
@@ -3782,11 +3829,17 @@ mod tests {
             (SendError::InternalError, UStatusCode::INTERNAL),
         ] {
             let lease_err: LeaseError<TxReservation> = LeaseError::uncertain(map_send_error(err));
-            assert_eq!(lease_err.status(), expected_status);
+            assert_eq!(lease_err.status(), UStatusCode::UNKNOWN);
+            assert!(!lease_err.status().is_retryable());
             assert_eq!(lease_err.exposure(), CommitExposure::Uncertain);
             assert!(lease_err.is_uncertain());
             let settled = lease_err.settled();
-            assert_eq!(settled.status(), expected_status);
+            assert_eq!(settled.status(), UStatusCode::UNKNOWN);
+            assert_eq!(settled.nonzero_status(), NonZeroStatusCode::UNKNOWN);
+            assert_eq!(
+                settled.raw_status_for_diagnostics().as_status_code(),
+                expected_raw_status
+            );
             assert_eq!(settled.exposure(), CommitExposure::Uncertain);
             assert!(!settled.is_safe_to_retry());
             assert_eq!(settled.fault_class(), FaultClass::Integrity);
@@ -4880,5 +4933,502 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         result
+    }
+
+    #[test]
+    fn existing_service_with_nonzero_history_size_is_refused_fail_closed() -> Result<(), String> {
+        let root = temp_root("nonzero-history");
+        let codec = TestAttrsCodec::default();
+        let topic = test_topic()?;
+
+        let result = (|| -> Result<(), String> {
+            let mut iox_cfg = Config::default();
+            let root_path =
+                Path::new(root.as_bytes()).map_err(|_| String::from("bad root path"))?;
+            iox_cfg.global.set_root_path(&root_path);
+            let raw_node = NodeBuilder::new()
+                .config(&iox_cfg)
+                .signal_handling_mode(SignalHandlingMode::Disabled)
+                .create::<ipc::Service>()
+                .map_err(|_| String::from("raw node"))?;
+
+            // Create an external service with `history_size = 4` and publish a pre-open frame
+            // before our binding opens the service.
+            let hist_svc_name = "uprotocol/v0/unit/nonzero_history_service";
+            let raw_hist_name =
+                ServiceName::new(hist_svc_name).map_err(|_| String::from("hist svc name"))?;
+            let align1 = Alignment::new(1).ok_or_else(|| String::from("align 1"))?;
+            let hist_svc = raw_node
+                .service_builder(&raw_hist_name)
+                .publish_subscribe::<[u8]>()
+                .user_header::<UProtocolShmHeader>()
+                .payload_alignment(align1)
+                .max_publishers(4)
+                .max_subscribers(8)
+                .subscriber_max_buffer_size(16)
+                .subscriber_max_borrowed_samples(4)
+                .history_size(4)
+                .enable_safe_overflow(false)
+                .create()
+                .map_err(|_| String::from("create hist svc"))?;
+
+            let raw_pub = hist_svc
+                .publisher_builder()
+                .initial_max_slice_len(128)
+                .allocation_strategy(AllocationStrategy::Static)
+                .create()
+                .map_err(|_| String::from("create hist raw pub"))?;
+            let hdr = UAttributesRef::publish(
+                TEST_UUID,
+                TopicAddress::new(&topic).map_err(|e| format!("topic: {e:?}"))?,
+            )
+            .map_err(|e| format!("hdr: {e}"))?
+            .with_encoding(EncodingId(1));
+            let encoded_meta = encode_test_meta(&hdr)?;
+            let stale_payload = b"HIST99";
+            let total_len = encoded_meta
+                .len()
+                .checked_add(stale_payload.len())
+                .ok_or_else(|| String::from("len overflow"))?;
+            let mut sample = raw_pub
+                .loan_slice(total_len)
+                .map_err(|_| String::from("loan hist"))?;
+            if let Some(m) = sample.payload_mut().get_mut(..encoded_meta.len()) {
+                m.copy_from_slice(&encoded_meta);
+            }
+            if let Some(p) = sample.payload_mut().get_mut(encoded_meta.len()..total_len) {
+                p.copy_from_slice(stale_payload);
+            }
+            let meta_u64 = u64::try_from(encoded_meta.len()).map_err(|_| String::from("u64"))?;
+            let payload_u64 =
+                u64::try_from(stale_payload.len()).map_err(|_| String::from("u64"))?;
+            *sample.user_header_mut() = UProtocolShmHeader::new(meta_u64, meta_u64, payload_u64, 1);
+            let _ = sample.send().map_err(|_| String::from("send hist"))?;
+
+            // Both subscriber and publisher MUST fail closed when `history_size != 0`.
+            let hist_cfg = ShmServiceConfig::new(hist_svc_name, 64, 64).with_root_path(&root);
+            assert!(matches!(
+                TestSub::<2, 64>::open_or_create(&hist_cfg, codec, TransportOrigin(730)),
+                Err(TransportError::InvalidConfig(_))
+            ));
+            assert!(matches!(
+                TestPub::<2, 64>::open_or_create(&hist_cfg, codec, TransportOrigin(731)),
+                Err(TransportError::InvalidConfig(_))
+            ));
+
+            // Positive control: identical external service with `history_size = 0` opens cleanly.
+            let zero_hist_name = "uprotocol/v0/unit/zero_history_service";
+            let raw_zero_name =
+                ServiceName::new(zero_hist_name).map_err(|_| String::from("zero svc name"))?;
+            let _zero_svc = raw_node
+                .service_builder(&raw_zero_name)
+                .publish_subscribe::<[u8]>()
+                .user_header::<UProtocolShmHeader>()
+                .payload_alignment(align1)
+                .max_publishers(4)
+                .max_subscribers(8)
+                .subscriber_max_buffer_size(16)
+                .subscriber_max_borrowed_samples(4)
+                .history_size(0)
+                .enable_safe_overflow(false)
+                .create()
+                .map_err(|_| String::from("create zero svc"))?;
+            let zero_cfg = ShmServiceConfig::new(zero_hist_name, 64, 64).with_root_path(&root);
+            let sub_ok = TestSub::<2, 64>::open_or_create(&zero_cfg, codec, TransportOrigin(732))
+                .map_err(|e| format!("zero-history sub open: {e}"))?;
+            let pub_ok = TestPub::<2, 64>::open_or_create(&zero_cfg, codec, TransportOrigin(733))
+                .map_err(|e| format!("zero-history pub open: {e}"))?;
+            drop(pub_ok);
+            drop(sub_ok);
+
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&root);
+        result
+    }
+
+    #[test]
+    fn bidirectional_service_creation_interop_stock_pub_with_held_and_source_subs(
+    ) -> Result<(), String> {
+        let root = temp_root("bidir-atomic-interop");
+        let codec = TestAttrsCodec::default();
+        let topic = test_topic()?;
+        let spec = RouteSpec::new(&topic, None, WireFormatId(1));
+
+        let result = (|| -> Result<(), String> {
+            for (label, pub_first, align) in [
+                ("pub_first_a1", true, 1usize),
+                ("pub_first_a16", true, 16usize),
+                ("sub_first_a1", false, 1usize),
+                ("sub_first_a16", false, 16usize),
+            ] {
+                let svc_name = format!("uprotocol/v0/unit/bidir_{label}");
+                let cfg = ShmServiceConfig::new(&svc_name, 64, 128)
+                    .with_root_path(&root)
+                    .with_payload_alignment(align)
+                    .with_subscriber_max_buffer_size(4)
+                    .with_subscriber_max_borrowed_samples(2)
+                    .with_max_loaned_samples(2);
+
+                let (mut pub_port, mut held_sub, mut src_sub) = if pub_first {
+                    let p = TestPub::<2, 64>::open_or_create(&cfg, codec, TransportOrigin(740))
+                        .map_err(|e| format!("{label} pub: {e}"))?;
+                    let h = TestSub::<2, 64>::open_or_create(&cfg, codec, TransportOrigin(741))
+                        .map_err(|e| format!("{label} held: {e}"))?;
+                    let s = TestSub::<2, 64>::open_or_create(&cfg, codec, TransportOrigin(742))
+                        .map_err(|e| format!("{label} src: {e}"))?;
+                    (p, h, s)
+                } else {
+                    let s = TestSub::<2, 64>::open_or_create(&cfg, codec, TransportOrigin(742))
+                        .map_err(|e| format!("{label} src: {e}"))?;
+                    let p = TestPub::<2, 64>::open_or_create(&cfg, codec, TransportOrigin(740))
+                        .map_err(|e| format!("{label} pub: {e}"))?;
+                    let h = TestSub::<2, 64>::open_or_create(&cfg, codec, TransportOrigin(741))
+                        .map_err(|e| format!("{label} held: {e}"))?;
+                    (p, h, s)
+                };
+
+                pub_port
+                    .update_connections()
+                    .map_err(|e| format!("{label} pub conn: {e}"))?;
+                held_sub
+                    .update_connections()
+                    .map_err(|e| format!("{label} held conn: {e}"))?;
+                src_sub
+                    .update_connections()
+                    .map_err(|e| format!("{label} src conn: {e}"))?;
+
+                let align_u32 = u32::try_from(align).map_err(|_| String::from("align u32"))?;
+                let tx_route = pub_port
+                    .prepare_tx(
+                        spec,
+                        RouteSetup::new(
+                            AdmissionPath::DirectTrustedSealed,
+                            RouteDirection::SendOnly,
+                            align_u32,
+                            128,
+                        )
+                        .map_err(|e| format!("{label} tx setup: {e}"))?,
+                    )
+                    .map_err(|e| format!("{label} prepare_tx: {e}"))?;
+                let held_route = held_sub
+                    .prepare_rx(
+                        spec,
+                        RouteSetup::new(
+                            AdmissionPath::DirectTrustedSealed,
+                            RouteDirection::ReceiveOnly,
+                            align_u32,
+                            128,
+                        )
+                        .map_err(|e| format!("{label} held setup: {e}"))?,
+                    )
+                    .map_err(|e| format!("{label} prepare_rx held: {e}"))?;
+                let src_route = src_sub
+                    .prepare_rx(
+                        spec,
+                        RouteSetup::new(
+                            AdmissionPath::SnapshotUntrustedWriter,
+                            RouteDirection::ReceiveOnly,
+                            align_u32,
+                            128,
+                        )
+                        .map_err(|e| format!("{label} src setup: {e}"))?,
+                    )
+                    .map_err(|e| format!("{label} prepare_rx src: {e}"))?;
+
+                let payload = b"bidir-stock-pub-atomic-sub-interop-payload";
+                let msg = UMessage::publish(
+                    TEST_UUID,
+                    TopicAddress::new(&topic).map_err(|e| format!("topic: {e:?}"))?,
+                )
+                .map_err(|e| format!("msg: {e}"))?
+                .with_payload(EncodingId(1), payload);
+                pub_port
+                    .send(tx_route, &msg, WireFormatId(1))
+                    .map_err(|e| format!("{label} send: {e}"))?;
+
+                let held_lease = held_sub
+                    .poll(held_route, held_sub.drain_mark())
+                    .map_err(|e| format!("{label} held poll: {e}"))?
+                    .ok_or_else(|| format!("{label} missing held frame"))?;
+                let held_ev = held_sub
+                    .lease_evidence(&held_lease)
+                    .map_err(|e| format!("{label} held ev: {e}"))?;
+                let held_bytes = held_sub
+                    .payload(&held_lease)
+                    .map_err(|e| format!("{label} held payload: {e}"))?
+                    .ok_or_else(|| format!("{label} missing held payload"))?;
+                assert_eq!(held_bytes, payload);
+                assert_eq!(held_bytes.as_ptr().addr(), held_ev.payload_base);
+                assert_eq!(
+                    held_sub.release(held_lease),
+                    Ok(ReleaseOutcome::SharedRelinquished)
+                );
+
+                let src_lease = src_sub
+                    .poll(src_route, src_sub.drain_mark())
+                    .map_err(|e| format!("{label} src poll: {e}"))?
+                    .ok_or_else(|| format!("{label} missing src frame"))?;
+                assert_eq!(
+                    src_sub.payload(&src_lease),
+                    Err(UStatusCode::FAILED_PRECONDITION)
+                );
+                let mut dst = [0u8; 64];
+                let copied = src_sub
+                    .copy_payload_into(&src_lease, &mut dst)
+                    .map_err(|e| format!("{label} copy_payload_into: {e}"))?
+                    .ok_or_else(|| format!("{label} missing copied len"))?;
+                assert_eq!(dst.get(..copied), Some(&payload[..]));
+                assert_eq!(
+                    src_sub.release(src_lease),
+                    Ok(ReleaseOutcome::SharedRelinquished)
+                );
+            }
+
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&root);
+        result
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn atomic_cell_miri_plain_v0_handoff_and_concurrent_mutation() -> Result<(), String> {
+        use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
+        use std::alloc::{alloc_zeroed, dealloc};
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        const PAYLOAD_LEN: usize = 64;
+        const HDR_OFF: usize = 0;
+        const PAYLOAD_OFF: usize = crate::header::HEADER_SIZE;
+        const TOTAL_SIZE: usize = PAYLOAD_OFF + PAYLOAD_LEN;
+
+        struct SharedChunk {
+            base: *mut u8,
+            layout: Layout,
+            published: AtomicUsize,
+        }
+
+        // SAFETY: Test-only stand-in for one shared SHM chunk allocation accessed via raw
+        // pointers with explicit `Release`/`Acquire` handoff and atomic cells.
+        unsafe impl Send for SharedChunk {}
+        // SAFETY: Shared read/atomic access across publisher and subscriber test threads.
+        unsafe impl Sync for SharedChunk {}
+
+        impl Drop for SharedChunk {
+            fn drop(&mut self) {
+                // SAFETY: Matches `alloc_zeroed(self.layout)` below.
+                unsafe { dealloc(self.base, self.layout) };
+            }
+        }
+
+        let layout = Layout::from_size_align(TOTAL_SIZE, crate::header::HEADER_ALIGN)
+            .map_err(|_| String::from("chunk layout"))?;
+        // SAFETY: Non-zero aligned layout.
+        let base = unsafe { alloc_zeroed(layout) };
+        if base.is_null() {
+            return Err(String::from("alloc_zeroed returned null"));
+        }
+        let shm = Arc::new(SharedChunk {
+            base,
+            layout,
+            published: AtomicUsize::new(usize::MAX),
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let start_race = Arc::new(Barrier::new(2));
+
+        let shm_w = Arc::clone(&shm);
+        let stop_w = Arc::clone(&stop);
+        let bar_w = Arc::clone(&start_race);
+
+        let writer = thread::spawn(move || {
+            // Plain non-atomic stock `v0` publisher writes before `Release` handoff.
+            {
+                // SAFETY: Unique pre-handoff write within allocated chunk.
+                let hdr = unsafe { &mut *shm_w.base.add(HDR_OFF).cast::<UProtocolShmHeader>() };
+                *hdr = UProtocolShmHeader::new(16, 16, 48, 8);
+                // SAFETY: Unique pre-handoff write within allocated chunk.
+                let payload = unsafe {
+                    core::slice::from_raw_parts_mut(shm_w.base.add(PAYLOAD_OFF), PAYLOAD_LEN)
+                };
+                for (i, b) in payload.iter_mut().enumerate() {
+                    let idx_u8 = u8::try_from(i & 0xFF).unwrap_or(0);
+                    *b = idx_u8.wrapping_mul(5) ^ 0xA5;
+                }
+            }
+
+            shm_w.published.store(0, Ordering::Release);
+            bar_w.wait();
+
+            // Concurrent atomic mutation of BOTH user header and payload bytes while subscriber
+            // holds `&AtomicShmHeader` and cached `*const AtomicByte`.
+            // SAFETY: Within allocated chunk, 8-aligned header and 1-aligned payload bytes.
+            let hdr_cells = unsafe {
+                core::slice::from_raw_parts(
+                    shm_w.base.add(HDR_OFF).cast::<AtomicU8>(),
+                    crate::header::HEADER_SIZE,
+                )
+            };
+            // SAFETY: Within allocated chunk.
+            let payload_cells = unsafe {
+                core::slice::from_raw_parts(
+                    shm_w.base.add(PAYLOAD_OFF).cast::<AtomicU8>(),
+                    PAYLOAD_LEN,
+                )
+            };
+            let mut epoch = 1u8;
+            while !stop_w.load(Ordering::Relaxed) {
+                for c in hdr_cells {
+                    c.store(epoch, Ordering::Relaxed);
+                }
+                for (i, c) in payload_cells.iter().enumerate() {
+                    let idx_u8 = u8::try_from(i & 0xFF).unwrap_or(0);
+                    c.store(epoch ^ idx_u8, Ordering::Relaxed);
+                }
+                epoch = epoch.wrapping_add(1);
+                thread::yield_now();
+            }
+        });
+
+        while shm.published.load(Ordering::Acquire) == usize::MAX {
+            thread::yield_now();
+        }
+
+        // SAFETY: `Acquire` observed `Release`; `AtomicShmHeader` matches `UProtocolShmHeader`
+        // size 40, alignment 8.
+        let user_hdr: &AtomicShmHeader =
+            unsafe { &*shm.base.add(HDR_OFF).cast_const().cast::<AtomicShmHeader>() };
+        let (region_ptr, region_len): (*const AtomicByte, usize) = {
+            // SAFETY: `Acquire` observed `Release`; `AtomicByte` is `#[repr(transparent)]` over
+            // `AtomicU8` (size 1, alignment 1).
+            let region: &[AtomicByte] = unsafe {
+                core::slice::from_raw_parts(
+                    shm.base.add(PAYLOAD_OFF).cast_const().cast::<AtomicByte>(),
+                    PAYLOAD_LEN,
+                )
+            };
+            (region.as_ptr(), region.len())
+        };
+        assert_eq!(region_len, PAYLOAD_LEN);
+
+        // Clean read before concurrent mutation must match plain `v0` bytes exactly.
+        let clean_hdr_bytes = user_hdr.snapshot_bytes();
+        let clean_hdr = UProtocolShmHeader::from_native_bytes(&clean_hdr_bytes)
+            .map_err(|e| format!("decode clean hdr: {e}"))?;
+        assert_eq!(clean_hdr, UProtocolShmHeader::new(16, 16, 48, 8));
+
+        let mut clean_payload = [0u8; PAYLOAD_LEN];
+        // SAFETY: `region_ptr` points to `PAYLOAD_LEN` live `AtomicByte` cells.
+        unsafe {
+            atomic_copy_out(region_ptr, &mut clean_payload);
+        }
+        for (i, &b) in clean_payload.iter().enumerate() {
+            let idx_u8 = u8::try_from(i & 0xFF).unwrap_or(0);
+            assert_eq!(b, idx_u8.wrapping_mul(5) ^ 0xA5);
+        }
+
+        // Concurrent atomic mutation stress under `&AtomicShmHeader` and cached `*const AtomicByte`.
+        start_race.wait();
+        let mut dst = [0u8; PAYLOAD_LEN];
+        let mut acc = 0u8;
+        for _ in 0..16 {
+            let snap_hdr = user_hdr.snapshot_bytes();
+            // SAFETY: `region_ptr` points to `PAYLOAD_LEN` live `AtomicByte` cells.
+            unsafe {
+                atomic_copy_out(region_ptr, &mut dst);
+            }
+            acc ^= snap_hdr.first().copied().unwrap_or(0) ^ dst.first().copied().unwrap_or(0);
+            thread::yield_now();
+        }
+        let _ = core::hint::black_box(acc);
+
+        stop.store(true, Ordering::Relaxed);
+        writer
+            .join()
+            .map_err(|_| String::from("writer thread panicked"))?;
+        Ok(())
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn atomic_cell_miri_held_zero_copy_slice_from_atomic_ptr() -> Result<(), String> {
+        use core::sync::atomic::AtomicUsize;
+        use std::alloc::{alloc_zeroed, dealloc};
+        use std::sync::Arc;
+        use std::thread;
+
+        const PAYLOAD_LEN: usize = 64;
+
+        struct SharedBuf {
+            base: *mut u8,
+            layout: Layout,
+            published: AtomicUsize,
+        }
+
+        // SAFETY: Test-only stand-in for an immutable post-handoff `Held` SHM buffer.
+        unsafe impl Send for SharedBuf {}
+        // SAFETY: Shared read after `Release`/`Acquire` handoff.
+        unsafe impl Sync for SharedBuf {}
+
+        impl Drop for SharedBuf {
+            fn drop(&mut self) {
+                // SAFETY: Matches `alloc_zeroed(self.layout)`.
+                unsafe { dealloc(self.base, self.layout) };
+            }
+        }
+
+        let layout = Layout::from_size_align(PAYLOAD_LEN, 8).map_err(|_| String::from("layout"))?;
+        // SAFETY: Non-zero aligned layout.
+        let base = unsafe { alloc_zeroed(layout) };
+        if base.is_null() {
+            return Err(String::from("alloc_zeroed null"));
+        }
+        let shm = Arc::new(SharedBuf {
+            base,
+            layout,
+            published: AtomicUsize::new(usize::MAX),
+        });
+
+        let shm_w = Arc::clone(&shm);
+        let writer = thread::spawn(move || {
+            {
+                // SAFETY: Unique pre-handoff write within allocated buffer.
+                let bytes = unsafe { core::slice::from_raw_parts_mut(shm_w.base, PAYLOAD_LEN) };
+                for (i, b) in bytes.iter_mut().enumerate() {
+                    *b = u8::try_from(i.wrapping_add(1) & 0xFF).unwrap_or(0);
+                }
+            }
+            shm_w.published.store(0, Ordering::Release);
+        });
+
+        while shm.published.load(Ordering::Acquire) == usize::MAX {
+            thread::yield_now();
+        }
+
+        let (region_ptr, region_len): (*const AtomicByte, usize) = {
+            // SAFETY: `Acquire` observed `Release`; `AtomicByte` matches `u8` layout.
+            let region: &[AtomicByte] = unsafe {
+                core::slice::from_raw_parts(shm.base.cast_const().cast::<AtomicByte>(), PAYLOAD_LEN)
+            };
+            (region.as_ptr(), region.len())
+        };
+        assert_eq!(region_len, PAYLOAD_LEN);
+
+        // Exact `Rx::payload` pattern on `Held` (immutable after handoff): zero-copy `&[u8]`.
+        // SAFETY: No concurrent writes after handoff; `AtomicByte` is `#[repr(transparent)]`
+        // over `AtomicU8` (size 1, align 1).
+        let held_slice: &[u8] =
+            unsafe { core::slice::from_raw_parts(region_ptr.cast::<u8>(), region_len) };
+        for (i, &b) in held_slice.iter().enumerate() {
+            assert_eq!(b, u8::try_from(i.wrapping_add(1) & 0xFF).unwrap_or(0));
+        }
+
+        writer
+            .join()
+            .map_err(|_| String::from("writer thread panicked"))?;
+        Ok(())
     }
 }

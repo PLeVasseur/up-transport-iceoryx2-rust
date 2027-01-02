@@ -27,25 +27,47 @@
 //! - [`up_core::Rx::release`] drops stock `iceoryx2::sample::Sample` without mutating shared
 //!   memory and honestly reports [`up_core::ReleaseOutcome::SharedRelinquished`]; returning from
 //!   `Sample::drop` (`release_offset`) does not establish physical return-queue completion.
-//! - [`up_core::Tx::commit`] reports [`up_core::CommitExposure::Uncertain`] whenever
-//!   `iceoryx2::sample_mut::SampleMut::send` returns an error (upstream `Sender::deliver_offset`
-//!   may fail after partial delivery to earlier subscribers). Unsent loans aborted via
-//!   [`up_core::Tx::abort`], rejected before send, or dropped while reserved volatile-zero the
-//!   entire loaned byte slice and all 40 bytes of [`UProtocolShmHeader`].
-//! - **Residual upstream `iceoryx2 0.11.0` `SourceAccess` observation boundary:** On
-//!   [`up_core::LoanAccessClass::SourceAccess`] routes, [`up_core::Rx::payload`] (and therefore
-//!   [`up_core::Rx::message`] / [`up_core::Rx::recv`]) refuses direct `&[u8]` borrows with
-//!   [`up_core::UStatusCode::FAILED_PRECONDITION`]. [`up_core::Rx::copy_payload_into`] forms
-//!   **zero** shared slices and never re-reads the chunk element count: it copies strictly from
-//!   the poll-validated raw payload pointer cached in the receive loan via byte-wise
-//!   `core::ptr::read_volatile` plus `compiler_fence(Ordering::Acquire)`. However, inside
-//!   [`up_core::Rx::poll`], stock `iceoryx2 = "=0.11.0"` keeps `Sample::chunk` `pub(crate)` and
-//!   still forms one transient `&[u8]` (`payload()`), one `&UProtocolShmHeader`
-//!   (`user_header()`, immediately snapshotted via volatile byte-wise copy-out), and one
-//!   `&Header` (`header()`) per arrival (`iceoryx2/src/sample.rs:116-124,186-188,198-205`).
-//!   Concurrent-writer (`SourceAccess`) soundness against a maliciously mutating writer during
-//!   `poll` is therefore NOT claimed on stock `iceoryx2 0.11.0` and remains an explicit AoU
-//!   boundary.
+//! - [`up_core::Tx::commit`] returning `Ok(())` indicates handoff acceptance by
+//!   `iceoryx2::sample_mut::SampleMut::send`, not lossless delivery or a zero-drop guarantee: the
+//!   delivered subscriber count returned by `send()` is discarded, and full-queue discard
+//!   (`BackpressureStrategy::DiscardData` with `enable_safe_overflow = false`) or oldest-sample
+//!   eviction (`enable_safe_overflow = true`) can drop frames without error. Whenever
+//!   `SampleMut::send` returns an error, [`up_core::Tx::commit`] reports
+//!   [`up_core::lease::CommitExposure::Uncertain`] (upstream `Sender::deliver_offset` may fail
+//!   after partial delivery to earlier subscribers). Unsent loans aborted via [`up_core::Tx::abort`],
+//!   rejected before send, or dropped while reserved volatile-zero the entire loaned byte slice
+//!   and all 40 bytes of [`UProtocolShmHeader`].
+//! - **Warm-connection hot-path allocation qualification:** Zero heap allocation on the transmit
+//!   hot path holds once subscriber connections are established. The first [`up_core::Tx::commit`]
+//!   after a subscriber attaches without explicit [`Iceoryx2ShmPublisher::update_connections`]
+//!   warmup incurs upstream `iceoryx2 = "=0.11.0"` connection-setup allocations (41 allocator
+//!   calls observed); any later subscriber attachment repeats connection setup on the next commit.
+//! - **Distinct `TransportOrigin` caller AoU:** Assigning a distinct
+//!   [`up_core::frame::TransportOrigin`] to every [`Iceoryx2ShmPublisher`] and
+//!   [`Iceoryx2ShmSubscriber`] instance is a caller assumption of use; duplicate origins cannot
+//!   distinguish tokens passed to the wrong port instance.
+//! - **History refusal (`history_size == 0`):** Service open configures `.history_size(0)` and
+//!   fails closed with [`TransportError::InvalidConfig`] if an externally created service reports
+//!   `history_size != 0`, preventing pre-open history frames from entering a newly attached
+//!   subscriber.
+//! - **`SourceAccess` atomic-cell observation boundary and residual trusted control-plane AoU:**
+//!   [`Iceoryx2ShmSubscriber`] opens the `iceoryx2` subscriber with payload `[AtomicByte]`
+//!   (`#[repr(transparent)]` over `AtomicU8`, `type_name = "u8"`) and 40-byte 8-aligned user
+//!   header `AtomicShmHeader` (`#[repr(C, align(8))]`, `[AtomicU8; 40]`,
+//!   `type_name = "uprotocol.shm.UProtocolShmHeader.v0"`), wire-compatible with stock `v0`
+//!   publishers (`[u8]` + [`UProtocolShmHeader`]). On [`up_core::LoanAccessClass::SourceAccess`]
+//!   routes, [`up_core::Rx::payload`] (and therefore [`up_core::Rx::message`] /
+//!   [`up_core::Rx::recv`]) refuses direct `&[u8]` borrows with
+//!   [`up_core::UStatusCode::FAILED_PRECONDITION`], and neither [`up_core::Rx::poll`] nor
+//!   [`up_core::Rx::copy_payload_into`] ever forms `&[u8]` or `&UProtocolShmHeader` over
+//!   writer-writable shared memory (header, metadata, and payload bytes are read exclusively via
+//!   `AtomicU8::load(Ordering::Relaxed)` + `core::sync::atomic::fence(Ordering::Acquire)`).
+//!   [`up_core::LoanAccessClass::Held`] routes remain zero-copy via [`up_core::Rx::payload`].
+//!   **Residual AoU:** stock `iceoryx2 = "=0.11.0"`'s middleware control plane (`submission_queue`
+//!   `PointerOffset` pops, unchecked segment offset translation, allocator metadata, and plain
+//!   non-atomic `&PublishSubscribeHeader` / `Header::number_of_elements`) is not atomic-wrapped
+//!   and still requires a trusted middleware control plane; protected `SourceAccess` routes rely
+//!   on E2E Profile 1 CRC-64/XZ to reject torn snapshots.
 //! - [`up_core::Rx::retire_rx`] discards unread queued frames across publisher connections up to
 //!   `max_publishers * buffer_size` (stopping on `Ok(None)`). If caller-held
 //!   [`up_core::lease::RxLease`] tokens saturate a connection's

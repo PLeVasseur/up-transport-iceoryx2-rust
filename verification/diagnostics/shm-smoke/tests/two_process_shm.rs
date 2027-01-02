@@ -66,7 +66,7 @@ fn two_process_byte_identical_delivery_held_and_source_access() -> Result<(), St
     for (access, align, meta_len, payload_len, seed) in [
         // Default serialized route (`alignment = 1`) with odd 51-byte metadata and 77-byte payload.
         ("held", "1", "51", "77", "19"),
-        // SourceAccess route (`alignment = 16`): refuses `Rx::payload`, volatile copy-out succeeds.
+        // SourceAccess route (`alignment = 16`): refuses `Rx::payload`, atomic copy-out succeeds.
         ("source", "16", "32", "96", "37"),
     ] {
         let dir = TempShmDir::new(&format!("2proc-{access}"));

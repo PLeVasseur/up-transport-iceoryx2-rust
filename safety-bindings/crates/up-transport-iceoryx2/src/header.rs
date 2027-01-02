@@ -4,6 +4,8 @@
 //! Conforms to `UPProtocol.Spec.Transport.Iceoryx2` (`up-l1/bindings/iceoryx2.adoc`
 //! `dsn~up-transport-iceoryx2-header-version~1` and `def~up-transport-iceoryx2-receive-envelope~2`).
 
+use core::sync::atomic::{fence, AtomicU8, Ordering};
+
 use iceoryx2::prelude::ZeroCopySend;
 
 use crate::error::FrameError;
@@ -89,6 +91,77 @@ const _: () = assert!(core::mem::offset_of!(UProtocolShmHeader, metadata_len) ==
 const _: () = assert!(core::mem::offset_of!(UProtocolShmHeader, payload_offset) == 16);
 const _: () = assert!(core::mem::offset_of!(UProtocolShmHeader, payload_len) == 24);
 const _: () = assert!(core::mem::offset_of!(UProtocolShmHeader, alignment) == 32);
+
+/// Subscriber-side atomic byte cell matching `u8`'s exact `iceoryx2` `TypeDetail`.
+///
+/// `AtomicU8` wraps `UnsafeCell<u8>`, so `&[AtomicByte]` is `!Freeze` and carries no Rust/LLVM
+/// immutability assumption over writer-writable shared-memory payload bytes.
+#[repr(transparent)]
+#[derive(Debug)]
+pub(crate) struct AtomicByte(pub(crate) AtomicU8);
+
+const _: () = assert!(
+    core::mem::size_of::<AtomicByte>() == core::mem::size_of::<u8>()
+        && core::mem::align_of::<AtomicByte>() == core::mem::align_of::<u8>()
+);
+
+// SAFETY: `AtomicByte` is `#[repr(transparent)]` over `core::sync::atomic::AtomicU8`, which
+// matches `u8` in exact size (1), alignment (1), and representation, contains no pointers,
+// references, handles, or heap indirection, and registers `type_name() == "u8"` so subscribers
+// interoperate with stock `[u8]` publishers.
+#[allow(unsafe_code)]
+unsafe impl ZeroCopySend for AtomicByte {
+    unsafe fn type_name() -> &'static str {
+        "u8"
+    }
+}
+
+impl AtomicByte {
+    /// Performs a relaxed atomic byte load from shared memory.
+    #[inline]
+    pub(crate) fn load_relaxed(&self) -> u8 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Subscriber-side atomic-cell user header matching [`UProtocolShmHeader`]'s exact 40-byte,
+/// 8-byte-aligned `v0` layout and `iceoryx2` `TypeDetail`.
+#[repr(C, align(8))]
+#[derive(Debug)]
+pub(crate) struct AtomicShmHeader {
+    bytes: [AtomicU8; HEADER_SIZE],
+}
+
+const _: () = assert!(
+    core::mem::size_of::<AtomicShmHeader>() == core::mem::size_of::<UProtocolShmHeader>()
+        && core::mem::align_of::<AtomicShmHeader>() == core::mem::align_of::<UProtocolShmHeader>()
+);
+
+// SAFETY: `AtomicShmHeader` is `#[repr(C, align(8))]` with exact size 40 and alignment 8,
+// zero implicit padding, containing only `[AtomicU8; 40]` with no pointers, references,
+// handles, or heap indirection, matching `UProtocolShmHeader`'s exact `TypeDetail`
+// (`size = 40`, `alignment = 8`, `type_name = "uprotocol.shm.UProtocolShmHeader.v0"`).
+#[allow(unsafe_code)]
+unsafe impl ZeroCopySend for AtomicShmHeader {
+    unsafe fn type_name() -> &'static str {
+        UP_SHM_HEADER_TYPE_NAME
+    }
+}
+
+impl AtomicShmHeader {
+    /// Copies all 40 header bytes via `AtomicU8::load(Ordering::Relaxed)` followed by
+    /// `core::sync::atomic::fence(Ordering::Acquire)`. Never constructs `&UProtocolShmHeader`
+    /// or `&[u8]` over shared memory.
+    #[inline(never)]
+    pub(crate) fn snapshot_bytes(&self) -> [u8; HEADER_SIZE] {
+        let mut out = [0u8; HEADER_SIZE];
+        for (dst, src) in out.iter_mut().zip(self.bytes.iter()) {
+            *dst = src.load(Ordering::Relaxed);
+        }
+        fence(Ordering::Acquire);
+        out
+    }
+}
 
 /// Validated byte-region extents derived from a checked [`UProtocolShmHeader`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -473,6 +546,58 @@ mod tests {
         #[allow(unsafe_code)]
         let derived_name = unsafe { <UProtocolShmHeader as ZeroCopySend>::type_name() };
         assert_eq!(derived_name, UP_SHM_HEADER_TYPE_NAME);
+    }
+
+    #[test]
+    fn atomic_cell_miri_type_detail_and_layout_parity() -> Result<(), FrameError> {
+        use iceoryx2::service::static_config::message_type_details::{TypeDetail, TypeVariant};
+
+        assert_eq!(
+            core::mem::size_of::<AtomicByte>(),
+            core::mem::size_of::<u8>()
+        );
+        assert_eq!(
+            core::mem::align_of::<AtomicByte>(),
+            core::mem::align_of::<u8>()
+        );
+        assert_eq!(
+            core::mem::size_of::<AtomicShmHeader>(),
+            core::mem::size_of::<UProtocolShmHeader>()
+        );
+        assert_eq!(
+            core::mem::align_of::<AtomicShmHeader>(),
+            core::mem::align_of::<UProtocolShmHeader>()
+        );
+
+        // SAFETY: `ZeroCopySend::type_name` returns a static string literal for these types.
+        #[allow(unsafe_code)]
+        let (atomic_byte_name, atomic_hdr_name, plain_hdr_name) = unsafe {
+            (
+                <AtomicByte as ZeroCopySend>::type_name(),
+                <AtomicShmHeader as ZeroCopySend>::type_name(),
+                <UProtocolShmHeader as ZeroCopySend>::type_name(),
+            )
+        };
+        assert_eq!(atomic_byte_name, "u8");
+        assert_eq!(atomic_hdr_name, plain_hdr_name);
+        assert_eq!(
+            TypeDetail::new::<AtomicByte>(TypeVariant::Dynamic),
+            TypeDetail::new::<u8>(TypeVariant::Dynamic)
+        );
+        assert_eq!(
+            TypeDetail::new::<AtomicShmHeader>(TypeVariant::FixedSize),
+            TypeDetail::new::<UProtocolShmHeader>(TypeVariant::FixedSize)
+        );
+
+        let sample_hdr = UProtocolShmHeader::new(37, 48, 96, 16);
+        let raw = sample_hdr.to_native_bytes();
+        let atomic_hdr = AtomicShmHeader {
+            bytes: core::array::from_fn(|i| AtomicU8::new(raw.get(i).copied().unwrap_or(0))),
+        };
+        let snap = atomic_hdr.snapshot_bytes();
+        assert_eq!(snap, raw);
+        assert_eq!(UProtocolShmHeader::from_native_bytes(&snap)?, sample_hdr);
+        Ok(())
     }
 
     #[test]
