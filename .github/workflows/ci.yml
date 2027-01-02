@@ -23,6 +23,7 @@ concurrency:
 
 env:
   RUST_TOOLCHAIN: "1.100.1"
+  RUST_MIRI_TOOLCHAIN: "nightly-2026-12-01"
   CARGO_DENY_VERSION: "0.22.3"
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: "never"
@@ -128,4 +129,65 @@ jobs:
         shell: bash
         run: |
           printf '### safety-bindings\n> %s\n' "$UP_DISCLOSURES" \
+            >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+  miri-atomic-cell:
+    if: github.event_name != 'pull_request_target'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust nightly-2026-12-01 with miri and rust-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_MIRI_TOOLCHAIN}" --profile minimal \
+            --component miri --component rust-src
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cache/miri
+            safety-bindings/target/miri
+          key: >-
+            iox2-miri-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_MIRI_TOOLCHAIN }}-${{
+            hashFiles('safety-bindings/Cargo.lock') }}
+          restore-keys: >-
+            iox2-miri-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_MIRI_TOOLCHAIN }}-
+
+      - name: Verify atomic_cell_miri under Stacked Borrows and Tree Borrows
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest="safety-bindings/Cargo.toml"
+
+          echo "=== Miri Stacked Borrows (-Zmiri-strict-provenance) ==="
+          sb_rc=0
+          MIRIFLAGS="-Zmiri-strict-provenance" \
+            cargo "+${RUST_MIRI_TOOLCHAIN}" miri test \
+            --manifest-path "$manifest" --locked --lib atomic_cell_miri \
+            || sb_rc=$?
+
+          echo "=== Miri Tree Borrows (-Zmiri-tree-borrows -Zmiri-strict-provenance) ==="
+          tb_rc=0
+          MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance" \
+            cargo "+${RUST_MIRI_TOOLCHAIN}" miri test \
+            --manifest-path "$manifest" --locked --lib atomic_cell_miri \
+            || tb_rc=$?
+
+          echo "stacked_borrows_rc=${sb_rc} tree_borrows_rc=${tb_rc}"
+          if [ "$sb_rc" -ne 0 ] || [ "$tb_rc" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Record mandatory disclosures
+        if: always()
+        shell: bash
+        run: |
+          printf '### miri-atomic-cell\n> %s\n' "$UP_DISCLOSURES" \
             >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
