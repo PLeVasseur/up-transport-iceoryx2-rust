@@ -56,8 +56,8 @@ const STORAGE_HEADER_HEADROOM: usize = 4096;
 
 /// Fixed-capacity table of simultaneously tracked `DrainMark` budgets per subscriber.
 ///
-/// Older marks evicted beyond this window advance `min_live_drain_mark` monotonically so no
-/// evicted or previously exhausted mark can ever reset its finite drain budget.
+/// Older marks evicted beyond this window advance `retired_through` monotonically (inclusively)
+/// so no evicted or previously exhausted mark can ever reset its finite drain budget.
 const DRAIN_TRACK_CAP: usize = 8;
 
 const WORD_BYTES: usize = core::mem::size_of::<usize>();
@@ -1474,7 +1474,10 @@ impl<const MAX_META: usize, const TOKEN_CAP: usize, const TRACE_CAP: usize> Drop
 /// enforces all ordered `v0` Checks 0..7 over an atomic 40-byte header snapshot, checks actual
 /// runtime payload pointer alignment, preserves original wire-encoded metadata bytes per live
 /// lease, enforces a monotonic non-resetting [`DrainProfile::BoundedCount`] budget per
-/// [`DrainMark`], keeps [`LoanAccessClass::Held`] routes zero-copy via [`Rx::payload`], refuses
+/// [`DrainMark`] (retiring previously issued marks inclusively through `u64::MAX` on
+/// [`Rx::retire_rx`] and failing closed on [`Rx::drain_mark`] after `u64::MAX` without wrapping or
+/// reuse; recovery after epoch exhaustion requires a fresh [`Iceoryx2ShmSubscriber`] with a fresh
+/// [`TransportOrigin`]), keeps [`LoanAccessClass::Held`] routes zero-copy via [`Rx::payload`], refuses
 /// direct `&[u8]` payload borrows on [`LoanAccessClass::SourceAccess`] routes while copying out
 /// exclusively via `AtomicU8::load(Ordering::Relaxed)` + `fence(Ordering::Acquire)`, drains up to
 /// `max_publishers * buffer_size` unread frames on [`Rx::retire_rx`] (stopping on `Ok(None)` or
@@ -1510,7 +1513,7 @@ pub struct Iceoryx2ShmSubscriber<
     active_route: Option<RouteBinding>,
     route_gen: u32,
     issued_drain_epoch: Cell<u64>,
-    min_live_drain_mark: u64,
+    retired_through: u64,
     drain_windows: [Option<DrainWindow>; DRAIN_TRACK_CAP],
     next_loan_gen: u64,
 }
@@ -1582,7 +1585,7 @@ impl<
             active_route: None,
             route_gen: 0,
             issued_drain_epoch: Cell::new(0),
-            min_live_drain_mark: 1,
+            retired_through: 0,
             drain_windows: [None; DRAIN_TRACK_CAP],
             next_loan_gen: 0,
         })
@@ -1613,6 +1616,11 @@ impl<
         self.origin
     }
 
+    #[cfg(test)]
+    fn seed_issued_drain_epoch_for_test(&self, epoch: u64) {
+        self.issued_drain_epoch.set(epoch);
+    }
+
     fn live_loan(
         &self,
         lease: &RxLease,
@@ -1632,14 +1640,18 @@ impl<
         Ok(loan)
     }
 
-    /// Resolves the monotonic drain budget slot for `mark` without resetting previously decremented
-    /// or evicted marks.
+    /// Resolves the monotonic drain budget slot for `mark` without resetting previously decremented,
+    /// evicted, or retired marks.
     ///
     /// Guarantees that every [`DrainMark`] delivers at most `max_frames` samples across the entire
-    /// lifetime of the subscriber, even under alternating (`A -> B -> A`) or churned mark patterns.
+    /// lifetime of the subscriber, including at the `u64::MAX` boundary, even under alternating
+    /// (`A -> B -> A`), churned, or retire/re-prepare patterns. Retired marks are tracked
+    /// inclusively via `retired_through` (`0` initially, so unissued/exhausted `DrainMark(0)` is
+    /// always rejected); after `u64::MAX` is issued and retired, all subsequent polls fail closed
+    /// without dequeuing queued samples.
     fn resolve_drain_window(&mut self, mark: DrainMark, max_frames: u32) -> Option<usize> {
         let issued = self.issued_drain_epoch.get();
-        if mark.0 == 0 || mark.0 > issued || mark.0 < self.min_live_drain_mark {
+        if mark.0 == 0 || mark.0 > issued || mark.0 <= self.retired_through {
             return None;
         }
 
@@ -1665,8 +1677,8 @@ impl<
             }
         }
 
-        // Fixed table is full: evict the oldest tracked mark and advance `min_live_drain_mark`
-        // strictly past it so evicted marks can never be re-admitted with a fresh budget.
+        // Fixed table is full: evict the oldest tracked mark and advance `retired_through`
+        // inclusively through it so evicted marks can never be re-admitted with a fresh budget.
         let mut min_idx = 0usize;
         let mut min_mark_val = u64::MAX;
         for (idx, slot) in self.drain_windows.iter().enumerate() {
@@ -1680,7 +1692,7 @@ impl<
         if mark.0 <= min_mark_val {
             return None;
         }
-        self.min_live_drain_mark = self.min_live_drain_mark.max(min_mark_val.saturating_add(1));
+        self.retired_through = self.retired_through.max(min_mark_val);
         if let Some(slot) = self.drain_windows.get_mut(min_idx) {
             *slot = Some(DrainWindow {
                 mark,
@@ -1748,6 +1760,10 @@ where
         Ok(handle)
     }
 
+    /// Retires the active receive route, permanently retires every previously issued [`DrainMark`]
+    /// inclusively through `u64::MAX` (so no retired mark, including `DrainMark(u64::MAX)`, can
+    /// receive a fresh drain budget after re-preparing a route), and discards unread queued frames
+    /// up to `max_publishers * buffer_size`.
     fn retire_rx(&mut self, route: RouteHandle) -> Result<(), UStatusCode> {
         if route.origin() != self.origin || route.index() != 0 {
             return Err(UStatusCode::NOT_FOUND);
@@ -1756,7 +1772,7 @@ where
             if active.handle == route {
                 self.active_route = None;
                 self.route_gen = self.route_gen.saturating_add(1);
-                self.min_live_drain_mark = self.issued_drain_epoch.get().saturating_add(1);
+                self.retired_through = self.retired_through.max(self.issued_drain_epoch.get());
                 self.drain_windows = [None; DRAIN_TRACK_CAP];
                 // Discard queued unread frames across all connected publisher queues without
                 // mutating shared memory. `iceoryx2 0.11.0` keeps one receive queue of depth
@@ -1804,10 +1820,21 @@ where
         Ok(DrainProfile::BoundedCount { max_frames })
     }
 
+    /// Captures a monotonic [`DrainMark`] bounding a finite receive drain loop.
+    ///
+    /// Epochs advance strictly from `1` through `u64::MAX` without wrapping or reusing previously
+    /// issued marks. Once `u64::MAX` has been issued, further calls fail closed by returning the
+    /// permanently rejected sentinel `DrainMark(0)`, leaving queued samples untouched on
+    /// [`Rx::poll`]; recovery after epoch exhaustion requires opening a fresh
+    /// [`Iceoryx2ShmSubscriber`] with a fresh [`TransportOrigin`].
     fn drain_mark(&self) -> DrainMark {
-        let next = self.issued_drain_epoch.get().saturating_add(1);
-        self.issued_drain_epoch.set(next);
-        DrainMark(next)
+        match self.issued_drain_epoch.get().checked_add(1) {
+            Some(next) => {
+                self.issued_drain_epoch.set(next);
+                DrainMark(next)
+            }
+            None => DrainMark(0),
+        }
     }
 
     fn poll(
@@ -3524,8 +3551,8 @@ mod tests {
             assert_eq!(sub.payload(&l3), Ok(Some(&b"frame-3"[..])));
             assert_eq!(sub.release(l3), Ok(ReleaseOutcome::SharedRelinquished));
 
-            // Mark churn beyond `DRAIN_TRACK_CAP`: evicting `mark_a` advances `min_live_drain_mark`
-            // so `mark_a` stays permanently exhausted and never resets.
+            // Mark churn beyond `DRAIN_TRACK_CAP`: evicting `mark_a` advances `retired_through`
+            // inclusively so `mark_a` stays permanently exhausted and never resets.
             for _ in 0..DRAIN_TRACK_CAP.saturating_add(4) {
                 let m = sub.drain_mark();
                 pub_port
@@ -3552,6 +3579,304 @@ mod tests {
                 .ok_or_else(|| String::from("expected after-churn frame"))?;
             assert_eq!(sub.payload(&lf), Ok(Some(&b"after-churn"[..])));
             assert_eq!(sub.release(lf), Ok(ReleaseOutcome::SharedRelinquished));
+
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&root);
+        result
+    }
+
+    #[test]
+    fn drain_mark_saturation_retires_inclusively_and_fails_closed() -> Result<(), String> {
+        let root = temp_root("drain-sat-max");
+        let codec = TestAttrsCodec::default();
+        let topic = test_topic()?;
+        let spec = RouteSpec::new(&topic, None, WireFormatId(1));
+
+        let result = (|| -> Result<(), String> {
+            let cfg = ShmServiceConfig::new("uprotocol/v0/unit/drain_sat_max", 128, 64)
+                .with_root_path(&root)
+                .with_subscriber_max_buffer_size(1)
+                .with_subscriber_max_borrowed_samples(2)
+                .with_max_loaned_samples(2);
+            let mut sub = TestSub::<2, 128>::open_or_create(&cfg, codec, TransportOrigin(203))
+                .map_err(|e| format!("sub: {e}"))?;
+            let mut pub_port = TestPub::<2, 128>::open_or_create(&cfg, codec, TransportOrigin(204))
+                .map_err(|e| format!("pub: {e}"))?;
+            pub_port
+                .update_connections()
+                .map_err(|e| format!("pub connect: {e}"))?;
+            sub.update_connections()
+                .map_err(|e| format!("sub connect: {e}"))?;
+
+            let tx_setup = RouteSetup::new(
+                AdmissionPath::DirectTrustedSealed,
+                RouteDirection::SendOnly,
+                1,
+                64,
+            )
+            .map_err(|e| format!("tx setup: {e}"))?;
+            let rx_setup = RouteSetup::new(
+                AdmissionPath::DirectTrustedSealed,
+                RouteDirection::ReceiveOnly,
+                1,
+                64,
+            )
+            .map_err(|e| format!("rx setup: {e}"))?;
+            let tx_route = pub_port
+                .prepare_tx(spec, tx_setup)
+                .map_err(|e| format!("prepare_tx: {e}"))?;
+            let rx_route = sub
+                .prepare_rx(spec, rx_setup)
+                .map_err(|e| format!("prepare_rx: {e}"))?;
+
+            assert_eq!(
+                sub.drain_profile(rx_route),
+                Ok(DrainProfile::BoundedCount { max_frames: 1 })
+            );
+
+            let make_msg = |body: &'static [u8]| -> Result<UMessage<'_>, String> {
+                Ok(UMessage::publish(
+                    TEST_UUID,
+                    TopicAddress::new(&topic).map_err(|e| format!("topic: {e:?}"))?,
+                )
+                .map_err(|e| format!("msg: {e}"))?
+                .with_payload(EncodingId(1), body))
+            };
+
+            // Seed epoch to `u64::MAX - 1` so the next issued mark is the terminal `u64::MAX`.
+            sub.seed_issued_drain_epoch_for_test(u64::MAX - 1);
+            let max_mark = sub.drain_mark();
+            assert_eq!(max_mark, DrainMark(u64::MAX));
+
+            // Spend `DrainMark(u64::MAX)`'s single 1-frame budget.
+            pub_port
+                .send(tx_route, &make_msg(b"first")?, WireFormatId(1))
+                .map_err(|e| format!("send first: {e}"))?;
+            let first = sub
+                .poll(rx_route, max_mark)
+                .map_err(|e| format!("poll first: {e}"))?
+                .ok_or_else(|| String::from("expected first sample under DrainMark(u64::MAX)"))?;
+            assert_eq!(sub.payload(&first), Ok(Some(&b"first"[..])));
+            assert_eq!(sub.release(first), Ok(ReleaseOutcome::SharedRelinquished));
+
+            // Retire and re-prepare the receive route.
+            sub.retire_rx(rx_route)
+                .map_err(|e| format!("retire_rx: {e}"))?;
+            assert_eq!(sub.retired_through, u64::MAX);
+            let next_route = sub
+                .prepare_rx(spec, rx_setup)
+                .map_err(|e| format!("re-prepare_rx: {e}"))?;
+            assert_ne!(next_route, rx_route);
+
+            // Queue a second sample: retired `DrainMark(u64::MAX)` must NOT spend a second budget.
+            pub_port
+                .send(tx_route, &make_msg(b"second")?, WireFormatId(1))
+                .map_err(|e| format!("send second: {e}"))?;
+            assert_eq!(
+                sub.poll(next_route, max_mark),
+                Ok(None),
+                "retired DrainMark(u64::MAX) must never spend a second budget after retire_rx + prepare_rx"
+            );
+            assert_eq!(
+                sub.has_samples(),
+                Ok(true),
+                "queued sample must be preserved untouched on retired-mark refusal"
+            );
+
+            // Exhausted `drain_mark()` after `u64::MAX` must fail closed without wrapping or reusing `u64::MAX`.
+            let exhausted_mark = sub.drain_mark();
+            assert_eq!(
+                exhausted_mark,
+                DrainMark(0),
+                "exhausted drain_mark must fail closed without wrapping or reusing u64::MAX"
+            );
+            assert_eq!(sub.poll(next_route, exhausted_mark), Ok(None));
+            assert_eq!(
+                sub.has_samples(),
+                Ok(true),
+                "queued sample must remain untouched on exhausted-mark refusal"
+            );
+
+            // Verify the queued sample is still intact in SHM.
+            let queued = sub
+                .subscriber
+                .receive()
+                .map_err(|e| format!("peek queued sample: {e:?}"))?
+                .ok_or_else(|| String::from("expected intact queued sample"))?;
+            let raw_header = queued.user_header().snapshot_bytes();
+            let hdr = UProtocolShmHeader::from_native_bytes(&raw_header)
+                .map_err(|e| format!("decode queued header: {e}"))?;
+            let (layout, _) = hdr
+                .validate_header_and_extent_raw(queued.header().number_of_elements(), &sub.limits)
+                .map_err(|e| format!("validate queued header: {e}"))?;
+            let payload_cells = queued
+                .payload()
+                .get(layout.payload_offset..layout.payload_end)
+                .ok_or_else(|| String::from("queued payload out of bounds"))?;
+            let payload_bytes: std::vec::Vec<u8> =
+                payload_cells.iter().map(AtomicByte::load_relaxed).collect();
+            assert_eq!(payload_bytes.as_slice(), b"second");
+            drop(queued);
+
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&root);
+        result
+    }
+
+    #[test]
+    fn drain_mark_penultimate_retire_and_pre_retire_exhaustion_fail_closed() -> Result<(), String> {
+        let root = temp_root("drain-sat-penult");
+        let codec = TestAttrsCodec::default();
+        let topic = test_topic()?;
+        let spec = RouteSpec::new(&topic, None, WireFormatId(1));
+
+        let result = (|| -> Result<(), String> {
+            let cfg = ShmServiceConfig::new("uprotocol/v0/unit/drain_sat_penult", 128, 64)
+                .with_root_path(&root)
+                .with_subscriber_max_buffer_size(1)
+                .with_subscriber_max_borrowed_samples(2)
+                .with_max_loaned_samples(2);
+            let mut sub = TestSub::<2, 128>::open_or_create(&cfg, codec, TransportOrigin(205))
+                .map_err(|e| format!("sub: {e}"))?;
+            let mut pub_port = TestPub::<2, 128>::open_or_create(&cfg, codec, TransportOrigin(206))
+                .map_err(|e| format!("pub: {e}"))?;
+            pub_port
+                .update_connections()
+                .map_err(|e| format!("pub connect: {e}"))?;
+            sub.update_connections()
+                .map_err(|e| format!("sub connect: {e}"))?;
+
+            let tx_setup = RouteSetup::new(
+                AdmissionPath::DirectTrustedSealed,
+                RouteDirection::SendOnly,
+                1,
+                64,
+            )
+            .map_err(|e| format!("tx setup: {e}"))?;
+            let rx_setup = RouteSetup::new(
+                AdmissionPath::DirectTrustedSealed,
+                RouteDirection::ReceiveOnly,
+                1,
+                64,
+            )
+            .map_err(|e| format!("rx setup: {e}"))?;
+            let tx_route = pub_port
+                .prepare_tx(spec, tx_setup)
+                .map_err(|e| format!("prepare_tx: {e}"))?;
+            let rx_route = sub
+                .prepare_rx(spec, rx_setup)
+                .map_err(|e| format!("prepare_rx: {e}"))?;
+
+            let make_msg = |body: &'static [u8]| -> Result<UMessage<'_>, String> {
+                Ok(UMessage::publish(
+                    TEST_UUID,
+                    TopicAddress::new(&topic).map_err(|e| format!("topic: {e:?}"))?,
+                )
+                .map_err(|e| format!("msg: {e}"))?
+                .with_payload(EncodingId(1), body))
+            };
+
+            // Seed epoch to `u64::MAX - 2` so `penult` is `u64::MAX - 1` and `max_mark` is `u64::MAX`.
+            sub.seed_issued_drain_epoch_for_test(u64::MAX - 2);
+            let penult = sub.drain_mark();
+            assert_eq!(penult, DrainMark(u64::MAX - 1));
+
+            pub_port
+                .send(tx_route, &make_msg(b"penult-1")?, WireFormatId(1))
+                .map_err(|e| format!("send penult-1: {e}"))?;
+            let l1 = sub
+                .poll(rx_route, penult)
+                .map_err(|e| format!("poll penult-1: {e}"))?
+                .ok_or_else(|| String::from("expected penult-1"))?;
+            assert_eq!(sub.payload(&l1), Ok(Some(&b"penult-1"[..])));
+            assert_eq!(sub.release(l1), Ok(ReleaseOutcome::SharedRelinquished));
+
+            // Retire through `u64::MAX - 1` and re-prepare.
+            sub.retire_rx(rx_route)
+                .map_err(|e| format!("retire rx_route: {e}"))?;
+            assert_eq!(sub.retired_through, u64::MAX - 1);
+            let route2 = sub
+                .prepare_rx(spec, rx_setup)
+                .map_err(|e| format!("prepare route2: {e}"))?;
+            assert_ne!(route2, rx_route);
+
+            // `penult` is now retired; polling with it must fail closed without dequeuing `for-max`.
+            pub_port
+                .send(tx_route, &make_msg(b"for-max")?, WireFormatId(1))
+                .map_err(|e| format!("send for-max: {e}"))?;
+            assert_eq!(sub.poll(route2, penult), Ok(None));
+            assert_eq!(sub.has_samples(), Ok(true));
+
+            // Issue the terminal mark `u64::MAX`, then immediately call `drain_mark()` again
+            // BEFORE spending `max_mark`: exhaustion must fail closed without wrapping or reusing
+            // `u64::MAX`, and must neither dequeue `for-max` nor steal `max_mark`'s budget.
+            let max_mark = sub.drain_mark();
+            assert_eq!(max_mark, DrainMark(u64::MAX));
+            let exhausted_pre_retire = sub.drain_mark();
+            assert_eq!(
+                exhausted_pre_retire,
+                DrainMark(0),
+                "post-MAX drain_mark before retirement must fail closed without reusing u64::MAX"
+            );
+            assert_eq!(sub.poll(route2, exhausted_pre_retire), Ok(None));
+            assert_eq!(sub.has_samples(), Ok(true));
+
+            // `max_mark` still delivers its single 1-frame budget (`for-max` stayed intact).
+            let l2 = sub
+                .poll(route2, max_mark)
+                .map_err(|e| format!("poll for-max: {e}"))?
+                .ok_or_else(|| String::from("expected for-max under DrainMark(u64::MAX)"))?;
+            assert_eq!(sub.payload(&l2), Ok(Some(&b"for-max"[..])));
+            assert_eq!(sub.release(l2), Ok(ReleaseOutcome::SharedRelinquished));
+
+            // Second frame under `max_mark` is refused (budget of 1 spent) and remains queued.
+            pub_port
+                .send(tx_route, &make_msg(b"blocked")?, WireFormatId(1))
+                .map_err(|e| format!("send blocked: {e}"))?;
+            assert_eq!(sub.poll(route2, max_mark), Ok(None));
+            assert_eq!(sub.has_samples(), Ok(true));
+
+            // Retire through `u64::MAX` and re-prepare: both `max_mark` and subsequent
+            // `drain_mark()` calls fail closed while preserving newly queued frames.
+            sub.retire_rx(route2)
+                .map_err(|e| format!("retire route2: {e}"))?;
+            assert_eq!(sub.retired_through, u64::MAX);
+            let route3 = sub
+                .prepare_rx(spec, rx_setup)
+                .map_err(|e| format!("prepare route3: {e}"))?;
+            assert_ne!(route3, route2);
+
+            pub_port
+                .send(tx_route, &make_msg(b"after-max-retire")?, WireFormatId(1))
+                .map_err(|e| format!("send after-max-retire: {e}"))?;
+            assert_eq!(sub.poll(route3, max_mark), Ok(None));
+            assert_eq!(sub.drain_mark(), DrainMark(0));
+            assert_eq!(sub.poll(route3, DrainMark(0)), Ok(None));
+            assert_eq!(sub.has_samples(), Ok(true));
+
+            let queued = sub
+                .subscriber
+                .receive()
+                .map_err(|e| format!("peek queued after-max-retire: {e:?}"))?
+                .ok_or_else(|| String::from("expected intact after-max-retire sample"))?;
+            let raw_header = queued.user_header().snapshot_bytes();
+            let hdr = UProtocolShmHeader::from_native_bytes(&raw_header)
+                .map_err(|e| format!("decode queued header: {e}"))?;
+            let (layout, _) = hdr
+                .validate_header_and_extent_raw(queued.header().number_of_elements(), &sub.limits)
+                .map_err(|e| format!("validate queued header: {e}"))?;
+            let payload_cells = queued
+                .payload()
+                .get(layout.payload_offset..layout.payload_end)
+                .ok_or_else(|| String::from("queued payload out of bounds"))?;
+            let payload_bytes: std::vec::Vec<u8> =
+                payload_cells.iter().map(AtomicByte::load_relaxed).collect();
+            assert_eq!(payload_bytes.as_slice(), b"after-max-retire");
+            drop(queued);
 
             Ok(())
         })();

@@ -73,6 +73,14 @@
 //!   [`up_core::lease::RxLease`] tokens saturate a connection's
 //!   `subscriber_max_borrowed_samples`, frames queued behind that borrow-limited connection cannot
 //!   be dequeued until those leases are released.
+//! - **Monotonic `DrainMark` retirement and fail-closed exhaustion:** [`up_core::Rx::drain_mark`]
+//!   issues monotonically increasing epochs `1..=u64::MAX`, and [`up_core::Rx::retire_rx`]
+//!   permanently retires every previously issued mark inclusively through `u64::MAX`. Once
+//!   `u64::MAX` has been issued, further [`up_core::Rx::drain_mark`] calls fail closed without
+//!   wrapping or reusing `u64::MAX` (returning the permanently rejected sentinel `DrainMark(0)`),
+//!   leaving queued samples untouched on [`up_core::Rx::poll`]; recovery after epoch exhaustion
+//!   requires constructing a fresh [`Iceoryx2ShmSubscriber`] with a fresh
+//!   [`up_core::frame::TransportOrigin`].
 //! - [`UProtocolShmHeader`] implements the `v0` 40-byte native header layout
 //!   (`#[type_name("uprotocol.shm.UProtocolShmHeader.v0")]`) with no in-hop CRC, no encoding ID,
 //!   and no wire sequence counter. Accepted residual: random in-hop corruption of Plain payloads
