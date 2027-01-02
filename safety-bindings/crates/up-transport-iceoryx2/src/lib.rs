@@ -84,11 +84,18 @@
 //!   Profile 1 CRC-64/XZ to reject torn snapshots (and OS/MMU separation where header integrity
 //!   against writer tampering is required), while `Held` routes assume no concurrent writer
 //!   mutation after handoff.
-//! - [`up_core::Rx::retire_rx`] discards unread queued frames across publisher connections up to
-//!   `max_publishers * buffer_size` (stopping on `Ok(None)`). If caller-held
-//!   [`up_core::lease::RxLease`] tokens saturate a connection's
-//!   `subscriber_max_borrowed_samples`, frames queued behind that borrow-limited connection cannot
-//!   be dequeued until those leases are released.
+//! - [`up_core::Rx::retire_rx`] discards unread queued frames across both active and expired
+//!   publisher connections up to `(max_publishers + expired_connection_buffer) * buffer_size`
+//!   (where `expired_connection_buffer` matches upstream `Subscriber::new`'s
+//!   `max(subscriber_expired_connection_buffer, subscriber_max_borrowed_samples)`) before
+//!   committing retirement. If caller-held [`up_core::lease::RxLease`] tokens saturate a
+//!   connection's `subscriber_max_borrowed_samples` while unread frames remain queued behind it,
+//!   `retire_rx` fails closed with [`up_core::UStatusCode::RESOURCE_EXHAUSTED`] without retiring
+//!   the active route so the caller can release held leases and retry `retire_rx`; any other
+//!   upstream receive/connection failure returns [`up_core::UStatusCode::INTERNAL`], and reaching
+//!   the drain bound while samples remain queued returns
+//!   [`up_core::UStatusCode::RESOURCE_EXHAUSTED`] without committing retirement. (When all queues
+//!   are empty, held leases do not block retirement.)
 //! - **Monotonic `DrainMark` retirement and fail-closed exhaustion:** [`up_core::Rx::drain_mark`]
 //!   issues monotonically increasing epochs `1..=u64::MAX`, and [`up_core::Rx::retire_rx`]
 //!   permanently retires every previously issued mark inclusively through `u64::MAX`. Once

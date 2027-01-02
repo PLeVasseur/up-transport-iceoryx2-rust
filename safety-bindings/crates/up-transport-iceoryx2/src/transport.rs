@@ -1482,11 +1482,14 @@ impl<const MAX_META: usize, const TOKEN_CAP: usize, const TRACE_CAP: usize> Drop
 /// [`DrainMark`] (retiring previously issued marks inclusively through `u64::MAX` on
 /// [`Rx::retire_rx`] and failing closed on [`Rx::drain_mark`] after `u64::MAX` without wrapping or
 /// reuse; recovery after epoch exhaustion requires a fresh [`Iceoryx2ShmSubscriber`] with a fresh
-/// [`TransportOrigin`]), keeps [`LoanAccessClass::Held`] routes zero-copy via [`Rx::payload`], refuses
-/// direct `&[u8]` payload borrows on [`LoanAccessClass::SourceAccess`] routes while copying out
-/// exclusively via `AtomicU8::load(Ordering::Relaxed)` + `fence(Ordering::Acquire)`, drains up to
-/// `max_publishers * buffer_size` unread frames on [`Rx::retire_rx`] (stopping on `Ok(None)` or
-/// borrow-limit saturation when live leases remain held), and honestly reports
+/// [`TransportOrigin`]), keeps [`LoanAccessClass::Held`] routes zero-copy via [`Rx::payload`],
+/// refuses direct `&[u8]` payload borrows on [`LoanAccessClass::SourceAccess`] routes while
+/// copying out exclusively via `AtomicU8::load(Ordering::Relaxed)` + `fence(Ordering::Acquire)`,
+/// drains unread frames across both active and expired publisher connections up to
+/// `(max_publishers + expired_connection_buffer) * buffer_size` on [`Rx::retire_rx`] before
+/// committing retirement (failing closed without retiring the active route on
+/// `ReceiveError::ExceedsMaxBorrows`, any other `ReceiveError`, or non-empty drain-cap exhaustion
+/// so callers can release held leases and retry), and honestly reports
 /// [`ReleaseOutcome::SharedRelinquished`] on [`Rx::release`].
 ///
 /// # Residual Control-Plane, Header-Colocation, Cold-Poll, Process-Kill, and Origin AoUs
@@ -1530,6 +1533,7 @@ pub struct Iceoryx2ShmSubscriber<
     origin: TransportOrigin,
     limits: RouteLimits,
     max_publishers: usize,
+    expired_connection_buffer: usize,
     active_route: Option<RouteBinding>,
     route_gen: u32,
     issued_drain_epoch: Cell<u64>,
@@ -1587,6 +1591,14 @@ impl<
         let (node, service, _max_frame_bytes) =
             open_service::<AtomicByte, AtomicShmHeader>(config)?;
         let max_publishers = service.static_config().max_publishers().max(1);
+        // Match upstream `iceoryx2 0.11.0` `Subscriber::new`: expired-connection queue capacity is
+        // `max(subscriber_expired_connection_buffer, effective_subscriber_max_borrowed_samples)`.
+        let expired_connection_buffer = node
+            .config()
+            .defaults
+            .publish_subscribe
+            .subscriber_expired_connection_buffer
+            .max(service.static_config().subscriber_max_borrowed_samples());
         let subscriber = service
             .subscriber_builder()
             .buffer_size(config.subscriber_max_buffer_size)
@@ -1602,6 +1614,7 @@ impl<
             origin,
             limits: config.limits,
             max_publishers,
+            expired_connection_buffer,
             active_route: None,
             route_gen: 0,
             issued_drain_epoch: Cell::new(0),
@@ -1783,45 +1796,72 @@ where
     /// Retires the active receive route, permanently retires every previously issued [`DrainMark`]
     /// inclusively through `u64::MAX` (so no retired mark, including `DrainMark(u64::MAX)`, can
     /// receive a fresh drain budget after re-preparing a route), and discards unread queued frames
-    /// up to `max_publishers * buffer_size`.
+    /// across both active and expired publisher connections up to
+    /// `(max_publishers + expired_connection_buffer) * buffer_size` before committing retirement.
+    ///
+    /// Fails closed without retiring the active route or advancing retirement state if unread
+    /// frames remain queued behind borrow-limited caller leases
+    /// ([`UStatusCode::RESOURCE_EXHAUSTED`]), if `receive()` or `has_samples()` reports another
+    /// upstream error ([`UStatusCode::INTERNAL`]), or if unread samples still remain after
+    /// reaching the drain bound ([`UStatusCode::RESOURCE_EXHAUSTED`]).
     fn retire_rx(&mut self, route: RouteHandle) -> Result<(), UStatusCode> {
         if route.origin() != self.origin || route.index() != 0 {
             return Err(UStatusCode::NOT_FOUND);
         }
-        if let Some(active) = self.active_route.as_ref() {
-            if active.handle == route {
-                self.active_route = None;
-                self.route_gen = self.route_gen.saturating_add(1);
-                self.retired_through = self.retired_through.max(self.issued_drain_epoch.get());
-                self.drain_windows = [None; DRAIN_TRACK_CAP];
-                // Discard queued unread frames across all connected publisher queues without
-                // mutating shared memory. `iceoryx2 0.11.0` keeps one receive queue of depth
-                // `buffer_size()` per publisher connection (up to `max_publishers`), so bound the
-                // drain loop by `max_publishers * buffer_size()` while exiting as soon as
-                // `receive()` returns `Ok(None)`.
-                //
-                // Borrow-limited case: if caller-held `RxLease` tokens saturate a publisher
-                // connection's `subscriber_max_borrowed_samples`, upstream `Subscriber::receive()`
-                // skips borrow-limited connections and returns `Err(ReceiveError::ExceedsMaxBorrows)`
-                // once every remaining non-empty connection is borrow-limited. Because `retire_rx`
-                // cannot revoke live caller-owned leases, any frames queued behind a borrow-limited
-                // connection remain queued until those leases are released.
-                let drain_cap = self
-                    .max_publishers
-                    .saturating_mul(self.subscriber.buffer_size())
-                    .max(self.subscriber.buffer_size());
-                let mut discarded = 0usize;
-                while discarded < drain_cap {
-                    match self.subscriber.receive() {
-                        Ok(Some(sample)) => {
-                            drop(sample);
-                            discarded = discarded.wrapping_add(1);
-                        }
-                        Ok(None) | Err(_) => break,
+        let is_active = self
+            .active_route
+            .as_ref()
+            .is_some_and(|active| active.handle == route);
+        if is_active {
+            // Discard queued unread frames across both active publisher connections and expired
+            // (`to_be_removed_connections`) publisher connections BEFORE committing retirement.
+            // `iceoryx2 0.11.0` keeps one receive queue of depth `buffer_size()` per active
+            // publisher connection (up to `max_publishers`) and per expired connection retained
+            // in `to_be_removed_connections` (up to `expired_connection_buffer`), so bound the
+            // drain loop by `(max_publishers + expired_connection_buffer) * buffer_size()`.
+            //
+            // Fail closed without retiring `active_route` or advancing `route_gen` /
+            // `retired_through` if `receive()` returns `ReceiveError::ExceedsMaxBorrows` (so the
+            // caller can release held leases and retry `retire_rx(route)`), any other
+            // `ReceiveError`, or if `has_samples()` is not `Ok(false)` upon reaching `drain_cap`.
+            let buf_size = self.subscriber.buffer_size();
+            let drain_cap = self
+                .max_publishers
+                .saturating_add(self.expired_connection_buffer)
+                .saturating_mul(buf_size)
+                .max(buf_size);
+            let mut discarded = 0usize;
+            let mut drained_empty = false;
+            while discarded < drain_cap {
+                match self.subscriber.receive() {
+                    Ok(Some(sample)) => {
+                        drop(sample);
+                        discarded = discarded.wrapping_add(1);
+                    }
+                    Ok(None) => {
+                        drained_empty = true;
+                        break;
+                    }
+                    Err(ReceiveError::ExceedsMaxBorrows) => {
+                        return Err(UStatusCode::RESOURCE_EXHAUSTED);
+                    }
+                    Err(_) => {
+                        return Err(UStatusCode::INTERNAL);
                     }
                 }
-                return Ok(());
             }
+            if !drained_empty {
+                match self.subscriber.has_samples() {
+                    Ok(false) => {}
+                    Ok(true) => return Err(UStatusCode::RESOURCE_EXHAUSTED),
+                    Err(_) => return Err(UStatusCode::INTERNAL),
+                }
+            }
+            self.active_route = None;
+            self.route_gen = self.route_gen.saturating_add(1);
+            self.retired_through = self.retired_through.max(self.issued_drain_epoch.get());
+            self.drain_windows = [None; DRAIN_TRACK_CAP];
+            return Ok(());
         }
         if route.generation() < self.route_gen {
             return Ok(());
@@ -3800,10 +3840,13 @@ mod tests {
 
             // Populate all `DRAIN_TRACK_CAP` (8) tracking slots without triggering eviction.
             let mut first_mark = None;
+            let mut second_mark = None;
             for idx in 0..DRAIN_TRACK_CAP {
                 let mark = sub.drain_mark();
-                if first_mark.is_none() {
+                if idx == 0 {
                     first_mark = Some(mark);
+                } else if idx == 1 {
+                    second_mark = Some(mark);
                 }
                 pub_port
                     .send(tx_route, &make_msg(b"seed")?, WireFormatId(1))
@@ -3815,13 +3858,15 @@ mod tests {
                 assert_eq!(sub.release(lease), Ok(ReleaseOutcome::SharedRelinquished));
             }
             let first_mark = first_mark.ok_or_else(|| String::from("missing first_mark"))?;
+            let second_mark = second_mark.ok_or_else(|| String::from("missing second_mark"))?;
             assert!(
                 sub.drain_windows.iter().all(Option::is_some),
                 "expected all {DRAIN_TRACK_CAP} drain tracking slots to be occupied"
             );
             assert_eq!(sub.retired_through, 0);
 
-            // Install the 9th mark via eviction of `first_mark` and spend its 1-frame budget.
+            // Install the 9th mark via eviction of `first_mark` (`min_idx == 0`) and spend its
+            // 1-frame budget.
             let evicted_installer = sub.drain_mark();
             pub_port
                 .send(tx_route, &make_msg(b"evict-1")?, WireFormatId(1))
@@ -3856,7 +3901,9 @@ mod tests {
                 "queued frame must remain intact after eviction-installed mark exhaustion"
             );
 
-            // A fresh mark delivers the queued frame.
+            // A second eviction (`fresh` evicts `second_mark` at `min_idx == 1 != 0`) delivers
+            // `evict-2`, advances `retired_through` through `second_mark`, and enforces its own
+            // 1-frame budget on a subsequent poll.
             let fresh = sub.drain_mark();
             let l2 = sub
                 .poll(rx_route, fresh)
@@ -3864,6 +3911,34 @@ mod tests {
                 .ok_or_else(|| String::from("expected evict-2 under fresh mark"))?;
             assert_eq!(sub.payload(&l2), Ok(Some(&b"evict-2"[..])));
             assert_eq!(sub.release(l2), Ok(ReleaseOutcome::SharedRelinquished));
+            assert_eq!(sub.retired_through, second_mark.0);
+
+            pub_port
+                .send(tx_route, &make_msg(b"evict-3")?, WireFormatId(1))
+                .map_err(|e| format!("send evict-3: {e}"))?;
+            assert_eq!(sub.has_samples(), Ok(true));
+            assert_eq!(
+                sub.poll(rx_route, fresh),
+                Ok(None),
+                "second poll under second eviction-installed 1-frame mark (min_idx != 0) must return Ok(None)"
+            );
+            assert_eq!(
+                sub.poll(rx_route, second_mark),
+                Ok(None),
+                "second evicted mark must remain retired"
+            );
+            assert_eq!(
+                sub.has_samples(),
+                Ok(true),
+                "queued frame must remain intact after second eviction-installed mark exhaustion"
+            );
+            let final_mark = sub.drain_mark();
+            let l3 = sub
+                .poll(rx_route, final_mark)
+                .map_err(|e| format!("poll evict-3: {e}"))?
+                .ok_or_else(|| String::from("expected evict-3 under final mark"))?;
+            assert_eq!(sub.payload(&l3), Ok(Some(&b"evict-3"[..])));
+            assert_eq!(sub.release(l3), Ok(ReleaseOutcome::SharedRelinquished));
 
             Ok(())
         })();
@@ -5404,6 +5479,380 @@ mod tests {
                 .ok_or_else(|| String::from("missing post-retire frame"))?;
             assert_eq!(sub.payload(&lease), Ok(Some(&b"post-retire"[..])));
             assert_eq!(sub.release(lease), Ok(ReleaseOutcome::SharedRelinquished));
+
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&root);
+        result
+    }
+
+    #[test]
+    fn retire_rx_drains_expired_and_active_publisher_queues_on_replacement() -> Result<(), String> {
+        let root = temp_root("retire-replace");
+        let codec = TestAttrsCodec::default();
+        let topic = test_topic()?;
+        let spec = RouteSpec::new(&topic, None, WireFormatId(1));
+        let cfg = ShmServiceConfig::new("uprotocol/v0/unit/retire_replacement", 64, 64)
+            .with_root_path(&root)
+            .with_max_publishers(1)
+            .with_max_subscribers(1)
+            .with_max_loaned_samples(2)
+            .with_subscriber_max_buffer_size(2)
+            .with_subscriber_max_borrowed_samples(2);
+
+        let result = (|| -> Result<(), String> {
+            let tx_setup = RouteSetup::new(
+                AdmissionPath::DirectTrustedSealed,
+                RouteDirection::SendOnly,
+                1,
+                64,
+            )
+            .map_err(|e| format!("tx setup: {e}"))?;
+            let rx_setup = RouteSetup::new(
+                AdmissionPath::DirectTrustedSealed,
+                RouteDirection::ReceiveOnly,
+                1,
+                64,
+            )
+            .map_err(|e| format!("rx setup: {e}"))?;
+
+            let mut rx = TestSub::<2, 64>::open_or_create(&cfg, codec, TransportOrigin(750))
+                .map_err(|e| format!("rx: {e}"))?;
+            let old_route = rx
+                .prepare_rx(spec, rx_setup)
+                .map_err(|e| format!("prepare old_route: {e}"))?;
+            let old_mark = rx.drain_mark();
+
+            let make_msg = |body: &'static [u8]| -> Result<UMessage<'_>, String> {
+                Ok(UMessage::publish(
+                    TEST_UUID,
+                    TopicAddress::new(&topic).map_err(|e| format!("topic: {e:?}"))?,
+                )
+                .map_err(|e| format!("msg: {e}"))?
+                .with_payload(EncodingId(1), body))
+            };
+
+            // Publisher 1 fills the 2-frame buffer and drops, placing its unread queue into
+            // `iceoryx2`'s `to_be_removed_connections`.
+            {
+                let mut pub1 = TestPub::<2, 64>::open_or_create(&cfg, codec, TransportOrigin(751))
+                    .map_err(|e| format!("pub1: {e}"))?;
+                pub1.update_connections()
+                    .map_err(|e| format!("pub1 connect: {e}"))?;
+                rx.update_connections()
+                    .map_err(|e| format!("rx connect pub1: {e}"))?;
+                let tx1 = pub1
+                    .prepare_tx(spec, tx_setup)
+                    .map_err(|e| format!("prepare tx1: {e}"))?;
+                for body in [&b"expired-1"[..], &b"expired-2"[..]] {
+                    pub1.send(tx1, &make_msg(body)?, WireFormatId(1))
+                        .map_err(|e| format!("pub1 send: {e}"))?;
+                }
+                assert_eq!(rx.has_samples(), Ok(true));
+            }
+
+            // Publisher 2 replaces publisher 1 (`max_publishers == 1`) and queues 2 more frames.
+            let mut pub2 = TestPub::<2, 64>::open_or_create(&cfg, codec, TransportOrigin(752))
+                .map_err(|e| format!("pub2: {e}"))?;
+            pub2.update_connections()
+                .map_err(|e| format!("pub2 connect: {e}"))?;
+            rx.update_connections()
+                .map_err(|e| format!("rx connect pub2: {e}"))?;
+            let tx2 = pub2
+                .prepare_tx(spec, tx_setup)
+                .map_err(|e| format!("prepare tx2: {e}"))?;
+            for body in [&b"current-1"[..], &b"current-2"[..]] {
+                pub2.send(tx2, &make_msg(body)?, WireFormatId(1))
+                    .map_err(|e| format!("pub2 send: {e}"))?;
+            }
+            assert_eq!(rx.has_samples(), Ok(true));
+            assert_eq!(
+                rx.drain_profile(old_route),
+                Ok(DrainProfile::BoundedCount { max_frames: 2 })
+            );
+
+            // `retire_rx` must drain all 4 frames across expired + active connections.
+            assert_eq!(rx.retire_rx(old_route), Ok(()));
+            assert_eq!(rx.has_samples(), Ok(false));
+            // Idempotent re-retire and foreign/unadmitted handle refusal remain intact.
+            assert_eq!(rx.retire_rx(old_route), Ok(()));
+            assert_eq!(
+                rx.retire_rx(RouteHandle::new(TransportOrigin(999), 0, 0)),
+                Err(UStatusCode::NOT_FOUND)
+            );
+            assert_eq!(
+                rx.retire_rx(RouteHandle::new(TransportOrigin(750), 0, 99)),
+                Err(UStatusCode::NOT_FOUND)
+            );
+
+            let new_route = rx
+                .prepare_rx(spec, rx_setup)
+                .map_err(|e| format!("prepare new_route: {e}"))?;
+            assert_ne!(old_route, new_route);
+            assert_eq!(rx.poll(new_route, old_mark), Ok(None));
+            assert_eq!(
+                rx.poll(old_route, rx.drain_mark()),
+                Err(UStatusCode::NOT_FOUND)
+            );
+
+            let mut pre_retire_seen = 0usize;
+            for _ in 0..5 {
+                let Some(lease) = rx
+                    .poll(new_route, rx.drain_mark())
+                    .map_err(|e| format!("poll new_route: {e}"))?
+                else {
+                    break;
+                };
+                pre_retire_seen = pre_retire_seen.wrapping_add(1);
+                assert_eq!(rx.release(lease), Ok(ReleaseOutcome::SharedRelinquished));
+            }
+            assert_eq!(
+                pre_retire_seen, 0,
+                "retire_rx reported success but fresh route received {pre_retire_seen} pre-retirement frames"
+            );
+
+            // Post-retirement traffic from publisher 2 delivers cleanly on the fresh route.
+            pub2.send(tx2, &make_msg(b"post-replace")?, WireFormatId(1))
+                .map_err(|e| format!("pub2 post send: {e}"))?;
+            let lease = rx
+                .poll(new_route, rx.drain_mark())
+                .map_err(|e| format!("poll post-replace: {e}"))?
+                .ok_or_else(|| String::from("missing post-replace frame"))?;
+            assert_eq!(rx.payload(&lease), Ok(Some(&b"post-replace"[..])));
+            assert_eq!(rx.release(lease), Ok(ReleaseOutcome::SharedRelinquished));
+
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&root);
+        result
+    }
+
+    #[test]
+    fn retire_rx_fails_closed_when_borrow_limited_and_succeeds_after_release() -> Result<(), String>
+    {
+        let root = temp_root("retire-borrow-limit");
+        let codec = TestAttrsCodec::default();
+        let topic = test_topic()?;
+        let spec = RouteSpec::new(&topic, None, WireFormatId(1));
+        let cfg = ShmServiceConfig::new("uprotocol/v0/unit/retire_borrow_limited", 64, 64)
+            .with_root_path(&root)
+            .with_max_publishers(1)
+            .with_max_subscribers(1)
+            .with_max_loaned_samples(2)
+            .with_subscriber_max_buffer_size(2)
+            .with_subscriber_max_borrowed_samples(1);
+
+        let result = (|| -> Result<(), String> {
+            let tx_setup = RouteSetup::new(
+                AdmissionPath::DirectTrustedSealed,
+                RouteDirection::SendOnly,
+                1,
+                64,
+            )
+            .map_err(|e| format!("tx setup: {e}"))?;
+            let rx_setup = RouteSetup::new(
+                AdmissionPath::DirectTrustedSealed,
+                RouteDirection::ReceiveOnly,
+                1,
+                64,
+            )
+            .map_err(|e| format!("rx setup: {e}"))?;
+
+            let mut rx = TestSub::<2, 64>::open_or_create(&cfg, codec, TransportOrigin(753))
+                .map_err(|e| format!("rx: {e}"))?;
+            let mut pub1 = TestPub::<2, 64>::open_or_create(&cfg, codec, TransportOrigin(754))
+                .map_err(|e| format!("pub1: {e}"))?;
+            pub1.update_connections()
+                .map_err(|e| format!("pub1 connect: {e}"))?;
+            rx.update_connections()
+                .map_err(|e| format!("rx connect: {e}"))?;
+
+            let tx1 = pub1
+                .prepare_tx(spec, tx_setup)
+                .map_err(|e| format!("prepare tx1: {e}"))?;
+            let rx_route = rx
+                .prepare_rx(spec, rx_setup)
+                .map_err(|e| format!("prepare rx_route: {e}"))?;
+
+            let make_msg = |body: &'static [u8]| -> Result<UMessage<'_>, String> {
+                Ok(UMessage::publish(
+                    TEST_UUID,
+                    TopicAddress::new(&topic).map_err(|e| format!("topic: {e:?}"))?,
+                )
+                .map_err(|e| format!("msg: {e}"))?
+                .with_payload(EncodingId(1), body))
+            };
+
+            // Queue 2 frames, borrow 1 (saturating `subscriber_max_borrowed_samples == 1`) while
+            // the 2nd frame remains unread in the same connection queue.
+            pub1.send(tx1, &make_msg(b"held-1")?, WireFormatId(1))
+                .map_err(|e| format!("send held-1: {e}"))?;
+            pub1.send(tx1, &make_msg(b"queued-2")?, WireFormatId(1))
+                .map_err(|e| format!("send queued-2: {e}"))?;
+            let held = rx
+                .poll(rx_route, rx.drain_mark())
+                .map_err(|e| format!("poll held-1: {e}"))?
+                .ok_or_else(|| String::from("expected held-1"))?;
+            assert_eq!(rx.payload(&held), Ok(Some(&b"held-1"[..])));
+            assert_eq!(rx.has_samples(), Ok(true));
+
+            // `retire_rx` must fail closed with `RESOURCE_EXHAUSTED` and keep `rx_route` active.
+            assert_eq!(
+                rx.retire_rx(rx_route),
+                Err(UStatusCode::RESOURCE_EXHAUSTED),
+                "borrow-limited retire_rx with unread queued samples must fail closed"
+            );
+            assert_eq!(
+                rx.drain_profile(rx_route),
+                Ok(DrainProfile::BoundedCount { max_frames: 2 }),
+                "failed retire_rx must keep rx_route active"
+            );
+            assert_eq!(
+                rx.prepare_rx(spec, rx_setup),
+                Err(UStatusCode::RESOURCE_EXHAUSTED),
+                "active route must not be cleared on failed retire_rx"
+            );
+            assert_eq!(rx.has_samples(), Ok(true));
+            assert_eq!(rx.payload(&held), Ok(Some(&b"held-1"[..])));
+
+            // Releasing the held lease lets retrying `retire_rx(rx_route)` drain `queued-2` and
+            // commit retirement cleanly.
+            assert_eq!(rx.release(held), Ok(ReleaseOutcome::SharedRelinquished));
+            assert_eq!(rx.retire_rx(rx_route), Ok(()));
+            assert_eq!(rx.has_samples(), Ok(false));
+            assert_eq!(rx.retire_rx(rx_route), Ok(()));
+
+            let rx_route_2 = rx
+                .prepare_rx(spec, rx_setup)
+                .map_err(|e| format!("prepare rx_route_2: {e}"))?;
+            assert_ne!(rx_route, rx_route_2);
+            assert_eq!(
+                rx.poll(rx_route_2, rx.drain_mark()),
+                Ok(None),
+                "fresh route after retried retire_rx must see 0 pre-retirement frames"
+            );
+
+            // Also verify the borrow-limited case on an expired publisher connection.
+            pub1.send(tx1, &make_msg(b"exp-held-1")?, WireFormatId(1))
+                .map_err(|e| format!("send exp-held-1: {e}"))?;
+            pub1.send(tx1, &make_msg(b"exp-queued-2")?, WireFormatId(1))
+                .map_err(|e| format!("send exp-queued-2: {e}"))?;
+            let exp_held = rx
+                .poll(rx_route_2, rx.drain_mark())
+                .map_err(|e| format!("poll exp-held-1: {e}"))?
+                .ok_or_else(|| String::from("expected exp-held-1"))?;
+            assert_eq!(rx.payload(&exp_held), Ok(Some(&b"exp-held-1"[..])));
+            drop(pub1);
+            rx.update_connections()
+                .map_err(|e| format!("rx update after pub1 drop: {e}"))?;
+            assert_eq!(rx.has_samples(), Ok(true));
+
+            assert_eq!(
+                rx.retire_rx(rx_route_2),
+                Err(UStatusCode::RESOURCE_EXHAUSTED),
+                "borrow-limited expired connection with unread samples must fail closed"
+            );
+            assert_eq!(
+                rx.drain_profile(rx_route_2),
+                Ok(DrainProfile::BoundedCount { max_frames: 2 })
+            );
+            assert_eq!(rx.release(exp_held), Ok(ReleaseOutcome::SharedRelinquished));
+            assert_eq!(rx.retire_rx(rx_route_2), Ok(()));
+            assert_eq!(rx.has_samples(), Ok(false));
+
+            let rx_route_3 = rx
+                .prepare_rx(spec, rx_setup)
+                .map_err(|e| format!("prepare rx_route_3: {e}"))?;
+            assert_ne!(rx_route_2, rx_route_3);
+            assert_eq!(rx.poll(rx_route_3, rx.drain_mark()), Ok(None));
+
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&root);
+        result
+    }
+
+    #[test]
+    fn retire_rx_succeeds_with_held_lease_when_queue_is_empty() -> Result<(), String> {
+        let root = temp_root("retire-held-empty");
+        let codec = TestAttrsCodec::default();
+        let topic = test_topic()?;
+        let spec = RouteSpec::new(&topic, None, WireFormatId(1));
+        let cfg = ShmServiceConfig::new("uprotocol/v0/unit/retire_held_empty", 64, 64)
+            .with_root_path(&root)
+            .with_max_publishers(1)
+            .with_max_subscribers(1)
+            .with_max_loaned_samples(2)
+            .with_subscriber_max_buffer_size(2)
+            .with_subscriber_max_borrowed_samples(1);
+
+        let result = (|| -> Result<(), String> {
+            let tx_setup = RouteSetup::new(
+                AdmissionPath::DirectTrustedSealed,
+                RouteDirection::SendOnly,
+                1,
+                64,
+            )
+            .map_err(|e| format!("tx setup: {e}"))?;
+            let rx_setup = RouteSetup::new(
+                AdmissionPath::DirectTrustedSealed,
+                RouteDirection::ReceiveOnly,
+                1,
+                64,
+            )
+            .map_err(|e| format!("rx setup: {e}"))?;
+
+            let mut rx = TestSub::<2, 64>::open_or_create(&cfg, codec, TransportOrigin(755))
+                .map_err(|e| format!("rx: {e}"))?;
+            let mut pub1 = TestPub::<2, 64>::open_or_create(&cfg, codec, TransportOrigin(756))
+                .map_err(|e| format!("pub1: {e}"))?;
+            pub1.update_connections()
+                .map_err(|e| format!("pub1 connect: {e}"))?;
+            rx.update_connections()
+                .map_err(|e| format!("rx connect: {e}"))?;
+
+            let tx1 = pub1
+                .prepare_tx(spec, tx_setup)
+                .map_err(|e| format!("prepare tx1: {e}"))?;
+            let rx_route = rx
+                .prepare_rx(spec, rx_setup)
+                .map_err(|e| format!("prepare rx_route: {e}"))?;
+
+            let msg = UMessage::publish(
+                TEST_UUID,
+                TopicAddress::new(&topic).map_err(|e| format!("topic: {e:?}"))?,
+            )
+            .map_err(|e| format!("msg: {e}"))?
+            .with_payload(EncodingId(1), b"only-frame");
+            pub1.send(tx1, &msg, WireFormatId(1))
+                .map_err(|e| format!("send only-frame: {e}"))?;
+
+            // Saturate `subscriber_max_borrowed_samples == 1` while leaving the queue empty.
+            let held = rx
+                .poll(rx_route, rx.drain_mark())
+                .map_err(|e| format!("poll only-frame: {e}"))?
+                .ok_or_else(|| String::from("expected only-frame"))?;
+            assert_eq!(rx.payload(&held), Ok(Some(&b"only-frame"[..])));
+            assert_eq!(rx.has_samples(), Ok(false));
+
+            // With an empty queue, `receive()` returns `Ok(None)` and `retire_rx` succeeds cleanly.
+            assert_eq!(rx.retire_rx(rx_route), Ok(()));
+            assert_eq!(rx.retire_rx(rx_route), Ok(()));
+            assert_eq!(
+                rx.retire_rx(RouteHandle::new(TransportOrigin(998), 0, 0)),
+                Err(UStatusCode::NOT_FOUND)
+            );
+            assert_eq!(rx.payload(&held), Ok(Some(&b"only-frame"[..])));
+            assert_eq!(rx.release(held), Ok(ReleaseOutcome::SharedRelinquished));
+
+            let rx_route_2 = rx
+                .prepare_rx(spec, rx_setup)
+                .map_err(|e| format!("prepare rx_route_2: {e}"))?;
+            assert_ne!(rx_route, rx_route_2);
+            assert_eq!(rx.poll(rx_route_2, rx.drain_mark()), Ok(None));
 
             Ok(())
         })();
