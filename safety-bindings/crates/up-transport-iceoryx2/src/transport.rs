@@ -847,6 +847,10 @@ impl Drop for PendingTxLoan {
 ///   delivered subscriber count is discarded, and full-queue discard (`BackpressureStrategy::DiscardData`
 ///   with `enable_safe_overflow = false`) or oldest-sample eviction (`enable_safe_overflow = true`)
 ///   can drop frames without error.
+/// - **Abrupt process kill (`SIGKILL`):** Nodes use `SignalHandlingMode::Disabled`, and this crate
+///   does not perform dead-node discovery or stale-resource cleanup. If the publisher process is
+///   killed abruptly while holding an unsent reservation, `Drop` does not execute, so unsent-slot
+///   and header volatile scrubbing does not run and external supervisor/OS cleanup is required.
 /// - **Distinct `TransportOrigin`:** Callers must assign a distinct [`TransportOrigin`] to each
 ///   publisher and subscriber instance; duplicate origins cannot distinguish tokens passed to the
 ///   wrong port.
@@ -1485,14 +1489,29 @@ impl<const MAX_META: usize, const TOKEN_CAP: usize, const TRACE_CAP: usize> Drop
 /// borrow-limit saturation when live leases remain held), and honestly reports
 /// [`ReleaseOutcome::SharedRelinquished`] on [`Rx::release`].
 ///
-/// # Residual Control-Plane and Origin Assumptions of Use
+/// # Residual Control-Plane, Header-Colocation, Cold-Poll, Process-Kill, and Origin AoUs
 ///
-/// - **Trusted middleware control plane:** Typing the subscriber over `[AtomicByte]` +
-///   `AtomicShmHeader` eliminates transient `&[u8]` and `&UProtocolShmHeader` references over
-///   payload and 40-byte user-header bytes on `SourceAccess` routes. Stock `iceoryx2 = "=0.11.0"`'s
-///   control plane (`submission_queue` offsets, segment address translation, allocator metadata,
-///   and non-atomic `&PublishSubscribeHeader` / `Header::number_of_elements`) still requires a
-///   trusted middleware control plane.
+/// - **Header colocation and trusted middleware control plane:** Typing the subscriber over
+///   `[AtomicByte]` + `AtomicShmHeader` eliminates transient `&[u8]` and `&UProtocolShmHeader`
+///   references over payload and 40-byte user-header bytes on `SourceAccess` routes. However,
+///   stock `iceoryx2 = "=0.11.0"` colocates the middleware `PublishSubscribeHeader`, the 40-byte
+///   `v0` user header, and the byte region inside the same publisher-owned writer-writable SHM
+///   chunk (disjoint offsets within one mapping) and keeps its control plane (`submission_queue`
+///   offsets, segment address translation, allocator metadata, and non-atomic
+///   `&PublishSubscribeHeader` / `Header::number_of_elements`) non-atomic. Validation inspects a
+///   point-in-time snapshot; protected `SourceAccess` routes rely on E2E Profile 1 CRC-64/XZ to
+///   reject torn snapshots (and OS/MMU separation where header tampering must be prevented), while
+///   `Held` routes assume no concurrent writer mutation after handoff.
+/// - **Cold-poll connection allocations:** Zero heap allocation on the receive hot path holds only
+///   once publisher connections are established. The first [`Rx::poll`] (or [`Self::has_samples`]
+///   / [`Rx::retire_rx`]) after a publisher attaches without an explicit
+///   [`Self::update_connections`] warmup invokes stock `iceoryx2`'s `Subscriber::update_connections`
+///   (`force_update_connections`), incurring upstream connection-setup heap allocations and POSIX
+///   SHM segment opens/mappings; any subsequent publisher attachment or reconnection repeats
+///   connection setup on the next poll.
+/// - **Abrupt process kill (`SIGKILL`):** Nodes use `SignalHandlingMode::Disabled`, and this crate
+///   performs neither dead-node detection nor stale-resource cleanup; external supervisor or OS
+///   lifecycle recovery is required after an ungraceful publisher or subscriber crash.
 /// - **Distinct `TransportOrigin`:** Callers must assign a distinct [`TransportOrigin`] to each
 ///   publisher and subscriber instance.
 pub struct Iceoryx2ShmSubscriber<

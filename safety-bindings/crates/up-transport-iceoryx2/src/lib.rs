@@ -37,11 +37,22 @@
 //!   after partial delivery to earlier subscribers). Unsent loans aborted via [`up_core::Tx::abort`],
 //!   rejected before send, or dropped while reserved volatile-zero the entire loaned byte slice
 //!   and all 40 bytes of [`UProtocolShmHeader`].
-//! - **Warm-connection hot-path allocation qualification:** Zero heap allocation on the transmit
-//!   hot path holds once subscriber connections are established. The first [`up_core::Tx::commit`]
-//!   after a subscriber attaches without explicit [`Iceoryx2ShmPublisher::update_connections`]
-//!   warmup incurs upstream `iceoryx2 = "=0.11.0"` connection-setup allocations (41 allocator
-//!   calls observed); any later subscriber attachment repeats connection setup on the next commit.
+//! - **Warm-connection hot-path allocation qualification (transmit and receive):** Zero heap
+//!   allocation on the transmit and receive hot paths holds only once peer connections are
+//!   established. The first [`up_core::Tx::commit`] after a subscriber attaches without explicit
+//!   [`Iceoryx2ShmPublisher::update_connections`] warmup incurs upstream `iceoryx2 = "=0.11.0"`
+//!   connection-setup allocations (41 allocator calls observed), and the first cold
+//!   [`up_core::Rx::poll`] (or [`Iceoryx2ShmSubscriber::has_samples`] / [`up_core::Rx::retire_rx`])
+//!   after a publisher attaches without explicit [`Iceoryx2ShmSubscriber::update_connections`]
+//!   warmup invokes `Subscriber::update_connections` (`force_update_connections`), incurring
+//!   upstream connection-setup allocations and POSIX SHM segment opens/mappings. Any later peer
+//!   attachment or reconnection repeats connection setup on the next commit or poll.
+//! - **Abrupt process-kill (`SIGKILL`) AoU:** Nodes are opened with
+//!   `SignalHandlingMode::Disabled`, and this crate does not perform dead-node detection or
+//!   stale-resource cleanup (`Node::list` / `DeadNodeView::remove_stale_resources`). On abrupt
+//!   termination (`SIGKILL` / crash), Rust `Drop` does not run, so unsent-loan volatile scrubbing
+//!   does not execute and stale SHM segments, loaned/borrowed slots, and root-path files require
+//!   external supervisor or OS lifecycle recovery.
 //! - **Distinct `TransportOrigin` caller AoU:** Assigning a distinct
 //!   [`up_core::frame::TransportOrigin`] to every [`Iceoryx2ShmPublisher`] and
 //!   [`Iceoryx2ShmSubscriber`] instance is a caller assumption of use; duplicate origins cannot
@@ -50,24 +61,29 @@
 //!   fails closed with [`TransportError::InvalidConfig`] if an externally created service reports
 //!   `history_size != 0`, preventing pre-open history frames from entering a newly attached
 //!   subscriber.
-//! - **`SourceAccess` atomic-cell observation boundary and residual trusted control-plane AoU:**
-//!   [`Iceoryx2ShmSubscriber`] opens the `iceoryx2` subscriber with payload `[AtomicByte]`
-//!   (`#[repr(transparent)]` over `AtomicU8`, `type_name = "u8"`) and 40-byte 8-aligned user
-//!   header `AtomicShmHeader` (`#[repr(C, align(8))]`, `[AtomicU8; 40]`,
+//! - **`SourceAccess` atomic-cell observation boundary, header colocation, and residual trusted
+//!   control-plane AoU:** [`Iceoryx2ShmSubscriber`] opens the `iceoryx2` subscriber with payload
+//!   `[AtomicByte]` (`#[repr(transparent)]` over `AtomicU8`, `type_name = "u8"`) and 40-byte
+//!   8-aligned user header `AtomicShmHeader` (`#[repr(C, align(8))]`, `[AtomicU8; 40]`,
 //!   `type_name = "uprotocol.shm.UProtocolShmHeader.v0"`), wire-compatible with stock `v0`
-//!   publishers (`[u8]` + [`UProtocolShmHeader`]). On [`up_core::LoanAccessClass::SourceAccess`]
-//!   routes, [`up_core::Rx::payload`] (and therefore [`up_core::Rx::message`] /
-//!   [`up_core::Rx::recv`]) refuses direct `&[u8]` borrows with
+//!   publishers (`[u8]` + crate-private `WireShmHeader`). On
+//!   [`up_core::LoanAccessClass::SourceAccess`] routes, [`up_core::Rx::payload`] (and therefore
+//!   [`up_core::Rx::message`] / [`up_core::Rx::recv`]) refuses direct `&[u8]` borrows with
 //!   [`up_core::UStatusCode::FAILED_PRECONDITION`], and neither [`up_core::Rx::poll`] nor
 //!   [`up_core::Rx::copy_payload_into`] ever forms `&[u8]` or `&UProtocolShmHeader` over
 //!   writer-writable shared memory (header, metadata, and payload bytes are read exclusively via
 //!   `AtomicU8::load(Ordering::Relaxed)` + `core::sync::atomic::fence(Ordering::Acquire)`).
 //!   [`up_core::LoanAccessClass::Held`] routes remain zero-copy via [`up_core::Rx::payload`].
-//!   **Residual AoU:** stock `iceoryx2 = "=0.11.0"`'s middleware control plane (`submission_queue`
+//!   **Header-colocation and control-plane AoU:** stock `iceoryx2 = "=0.11.0"` colocates the
+//!   middleware `PublishSubscribeHeader`, the 40-byte `v0` user header, and the byte region in
+//!   the same publisher-owned writer-writable SHM chunk (disjoint byte ranges within one mapping,
+//!   not separate MMU-isolated segments), and keeps its control plane (`submission_queue`
 //!   `PointerOffset` pops, unchecked segment offset translation, allocator metadata, and plain
-//!   non-atomic `&PublishSubscribeHeader` / `Header::number_of_elements`) is not atomic-wrapped
-//!   and still requires a trusted middleware control plane; protected `SourceAccess` routes rely
-//!   on E2E Profile 1 CRC-64/XZ to reject torn snapshots.
+//!   non-atomic `&PublishSubscribeHeader` / `Header::number_of_elements`) non-atomic. Validation
+//!   operates on a point-in-time snapshot; protected `SourceAccess` routes therefore require E2E
+//!   Profile 1 CRC-64/XZ to reject torn snapshots (and OS/MMU separation where header integrity
+//!   against writer tampering is required), while `Held` routes assume no concurrent writer
+//!   mutation after handoff.
 //! - [`up_core::Rx::retire_rx`] discards unread queued frames across publisher connections up to
 //!   `max_publishers * buffer_size` (stopping on `Ok(None)`). If caller-held
 //!   [`up_core::lease::RxLease`] tokens saturate a connection's
