@@ -13,7 +13,7 @@ use iceoryx2::config::Config;
 use iceoryx2::node::NodeBuilder;
 use iceoryx2::prelude::{
     Alignment, AllocationStrategy, Path as IoxPath, SemanticString, ServiceName,
-    SignalHandlingMode, ipc,
+    SignalHandlingMode, ZeroCopySend, ipc,
 };
 use up_core::frame::{AdmissionPath, DrainProfile, LoanAccessClass, TransportOrigin};
 use up_core::lease::{ReleaseOutcome, SettledCommitError};
@@ -588,6 +588,43 @@ fn public_api_generic_roundtrip_held_source_access_and_drain_aba() -> Result<(),
 
 #[test]
 fn raw_iceoryx2_without_scrub_retains_canary_and_recycles_same_slot() -> Result<(), String> {
+    /// Test-local wire mirror matching `UProtocolShmHeader`'s exact 40-byte, 8-aligned `v0`
+    /// layout and `iceoryx2` type name without requiring public `ZeroCopySend` on
+    /// `UProtocolShmHeader`.
+    // SAFETY: `#[derive(ZeroCopySend)]` emits `unsafe impl ZeroCopySend` for this `#[repr(C)]`
+    // POD struct matching `UProtocolShmHeader`'s exact size, alignment, field offsets, and
+    // `type_name`.
+    #[allow(unsafe_code)]
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ZeroCopySend)]
+    #[type_name("uprotocol.shm.UProtocolShmHeader.v0")]
+    struct RawControlShmHeader {
+        version: u8,
+        reserved: [u8; 7],
+        metadata_len: u64,
+        payload_offset: u64,
+        payload_len: u64,
+        alignment: u64,
+    }
+
+    const _: () = assert!(
+        core::mem::size_of::<RawControlShmHeader>() == core::mem::size_of::<UProtocolShmHeader>()
+            && core::mem::align_of::<RawControlShmHeader>()
+                == core::mem::align_of::<UProtocolShmHeader>()
+            && core::mem::offset_of!(RawControlShmHeader, version)
+                == core::mem::offset_of!(UProtocolShmHeader, version)
+            && core::mem::offset_of!(RawControlShmHeader, reserved)
+                == core::mem::offset_of!(UProtocolShmHeader, reserved)
+            && core::mem::offset_of!(RawControlShmHeader, metadata_len)
+                == core::mem::offset_of!(UProtocolShmHeader, metadata_len)
+            && core::mem::offset_of!(RawControlShmHeader, payload_offset)
+                == core::mem::offset_of!(UProtocolShmHeader, payload_offset)
+            && core::mem::offset_of!(RawControlShmHeader, payload_len)
+                == core::mem::offset_of!(UProtocolShmHeader, payload_len)
+            && core::mem::offset_of!(RawControlShmHeader, alignment)
+                == core::mem::offset_of!(UProtocolShmHeader, alignment)
+    );
+
     // Control test proving that stock `iceoryx2 = "=0.11.0"` does NOT wipe unsent chunks on
     // `SampleMut::drop` and LIFO-recycles the exact same slot on `loan_slice_uninit`, confirming
     // our `/dev/shm` probe observes drop-time scrubbing rather than middleware zero-on-drop.
@@ -609,7 +646,7 @@ fn raw_iceoryx2_without_scrub_retains_canary_and_recycles_same_slot() -> Result<
     let service = node
         .service_builder(&svc_name)
         .publish_subscribe::<[u8]>()
-        .user_header::<UProtocolShmHeader>()
+        .user_header::<RawControlShmHeader>()
         .payload_alignment(align)
         .max_publishers(1)
         .max_subscribers(1)

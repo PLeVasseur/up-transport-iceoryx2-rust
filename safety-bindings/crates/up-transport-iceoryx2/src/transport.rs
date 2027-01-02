@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Single-worker `Iceoryx2ShmPublisher` (`up_core::Tx`) and `Iceoryx2ShmSubscriber`
 //! (`up_core::Rx`) over `iceoryx2::service::ipc::Service`: publishers loan `[u8]` with
-//! [`UProtocolShmHeader`], and subscribers open wire-compatible `[AtomicByte]` with
-//! `AtomicShmHeader` so `SourceAccess` routes never form `&[u8]` or `&UProtocolShmHeader` over
-//! writer-writable shared memory while `Held` routes remain zero-copy.
+//! crate-private `WireShmHeader` (transparent over [`UProtocolShmHeader`]), and subscribers open
+//! wire-compatible `[AtomicByte]` with `AtomicShmHeader` so `SourceAccess` routes never form
+//! `&[u8]` or `&UProtocolShmHeader` over writer-writable shared memory while `Held` routes remain
+//! zero-copy.
 
 use core::alloc::Layout;
 use core::cell::Cell;
@@ -38,7 +39,7 @@ use up_core::lease::{LeaseError, ReleaseOutcome, RxLease, TxReservation};
 use up_core::{Rx, Tx, UAttributes, UStatusCode, UUri, WireCodec};
 
 use crate::error::TransportError;
-use crate::header::{AtomicByte, AtomicShmHeader, UProtocolShmHeader};
+use crate::header::{AtomicByte, AtomicShmHeader, UProtocolShmHeader, WireShmHeader};
 
 /// Maximum valid Rust `Layout` byte size (`isize::MAX` as `usize` without signed casts).
 const MAX_LAYOUT_SIZE: usize = isize::MAX.unsigned_abs();
@@ -280,8 +281,8 @@ impl ChunkLayoutSpec {
         Self {
             header_size: core::mem::size_of::<PublishSubscribeHeader>(),
             header_align: core::mem::align_of::<PublishSubscribeHeader>(),
-            user_header_size: core::mem::size_of::<UProtocolShmHeader>(),
-            user_header_align: core::mem::align_of::<UProtocolShmHeader>(),
+            user_header_size: core::mem::size_of::<WireShmHeader>(),
+            user_header_align: core::mem::align_of::<WireShmHeader>(),
             payload_elem_size: core::mem::size_of::<u8>(),
             payload_align,
         }
@@ -804,7 +805,7 @@ impl RouteBinding {
 /// volatile-zeroes the entire loaned byte slice (`0..loaned_len`) and all 40 bytes of
 /// [`UProtocolShmHeader`] before returning the chunk to `iceoryx2`.
 struct PendingTxLoan {
-    sample: Option<SampleMut<ipc::Service, [u8], UProtocolShmHeader>>,
+    sample: Option<SampleMut<ipc::Service, [u8], WireShmHeader>>,
     route: RouteHandle,
     generation: u64,
     metadata_len: usize,
@@ -822,7 +823,7 @@ impl Drop for PendingTxLoan {
             // of the loaned slice (`0..loaned_len`) and all 40 bytes of `UProtocolShmHeader`
             // before returning the chunk to `iceoryx2`'s pool.
             volatile_zero_bytes(sample.payload_mut());
-            volatile_zero_header(sample.user_header_mut());
+            volatile_zero_header(&mut sample.user_header_mut().0);
         }
     }
 }
@@ -859,7 +860,7 @@ pub struct Iceoryx2ShmPublisher<
     // Field drop order is safety-relevant: scrub and release any live unsent loans BEFORE
     // dropping the publisher port, and drop the publisher port BEFORE dropping the node.
     loans: [Option<PendingTxLoan>; SLOTS],
-    publisher: Publisher<ipc::Service, [u8], UProtocolShmHeader>,
+    publisher: Publisher<ipc::Service, [u8], WireShmHeader>,
     _node: Node<ipc::Service>,
     codec: C,
     origin: TransportOrigin,
@@ -935,7 +936,7 @@ impl<
             ));
         }
 
-        let (node, service, max_frame_bytes) = open_service::<u8, UProtocolShmHeader>(config)?;
+        let (node, service, max_frame_bytes) = open_service::<u8, WireShmHeader>(config)?;
         // Re-validate the effective chunk and static data segment layout against the opened
         // service's static config before calling `publisher_builder().create()`, which invokes
         // `MessageTypeDetails::chunk_layout` (`Layout::from_size_align_unchecked`) and static
@@ -1403,7 +1404,7 @@ where
             if let Some(tail) = bytes.get_mut(payload_end..) {
                 tail.fill(0);
             }
-            *sample.user_header_mut() = header;
+            *sample.user_header_mut() = WireShmHeader(header);
         }
 
         // Point of handoff: disarm `PendingTxLoan::drop` before calling `SampleMut::send`.
@@ -3114,7 +3115,7 @@ mod tests {
             let _existing_half_service = raw_node
                 .service_builder(&raw_half_name)
                 .publish_subscribe::<[u8]>()
-                .user_header::<UProtocolShmHeader>()
+                .user_header::<WireShmHeader>()
                 .payload_alignment(raw_half_align)
                 .max_publishers(4)
                 .max_subscribers(8)
@@ -3142,7 +3143,7 @@ mod tests {
             let _existing_quarter_service = raw_node
                 .service_builder(&raw_quarter_name)
                 .publish_subscribe::<[u8]>()
-                .user_header::<UProtocolShmHeader>()
+                .user_header::<WireShmHeader>()
                 .payload_alignment(raw_quarter_align)
                 .max_publishers(4)
                 .max_subscribers(8)
@@ -3154,7 +3155,7 @@ mod tests {
 
             let caller_quarter_cfg =
                 ShmServiceConfig::new(svc_quarter_name, 1, 0).with_root_path(&root);
-            assert!(open_service::<u8, UProtocolShmHeader>(&caller_quarter_cfg).is_ok());
+            assert!(open_service::<u8, WireShmHeader>(&caller_quarter_cfg).is_ok());
             assert!(matches!(
                 TestPub::<2, 64>::open_or_create(&caller_quarter_cfg, codec, TransportOrigin(1)),
                 Err(TransportError::InvalidConfig(_))
@@ -3168,7 +3169,7 @@ mod tests {
             let _existing_valid_service = raw_node
                 .service_builder(&raw_valid_name)
                 .publish_subscribe::<[u8]>()
-                .user_header::<UProtocolShmHeader>()
+                .user_header::<WireShmHeader>()
                 .payload_alignment(raw_valid_align)
                 .max_publishers(4)
                 .max_subscribers(8)
@@ -4314,7 +4315,7 @@ mod tests {
             let raw_small_svc = raw_node
                 .service_builder(&raw_small_name)
                 .publish_subscribe::<[u8]>()
-                .user_header::<UProtocolShmHeader>()
+                .user_header::<WireShmHeader>()
                 .open()
                 .map_err(|_| String::from("raw open"))?;
             let raw_small_pub = raw_small_svc
@@ -4373,7 +4374,7 @@ mod tests {
             if let Some(p) = dst_26.get_mut(16..22) {
                 p.copy_from_slice(&payload_6);
             }
-            *ok_26.user_header_mut() = UProtocolShmHeader::new(5, 16, 6, 16);
+            *ok_26.user_header_mut() = WireShmHeader(UProtocolShmHeader::new(5, 16, 6, 16));
             assert_eq!(ok_26.send().map_err(|_| String::from("send 26"))?, 1);
 
             let lease_26 = sub_small
@@ -4405,7 +4406,7 @@ mod tests {
             if let Some(p) = dst_27.get_mut(16..22) {
                 p.copy_from_slice(&payload_6);
             }
-            *bad_27.user_header_mut() = UProtocolShmHeader::new(5, 16, 6, 16);
+            *bad_27.user_header_mut() = WireShmHeader(UProtocolShmHeader::new(5, 16, 6, 16));
             assert_eq!(bad_27.send().map_err(|_| String::from("send 27"))?, 1);
             assert_eq!(
                 sub_small.poll(rx_route, sub_small.drain_mark()),
@@ -4426,7 +4427,8 @@ mod tests {
                 if let Some(p) = dst_ba.get_mut(5..11) {
                     p.copy_from_slice(&payload_6);
                 }
-                *bad_align.user_header_mut() = UProtocolShmHeader::new(5, 5, 6, claimed_align);
+                *bad_align.user_header_mut() =
+                    WireShmHeader(UProtocolShmHeader::new(5, 5, 6, claimed_align));
                 assert_eq!(bad_align.send().map_err(|_| String::from("send ba"))?, 1);
                 assert_eq!(
                     sub_small.poll(rx_route, sub_small.drain_mark()),
@@ -4731,7 +4733,7 @@ mod tests {
                     .sample
                     .as_mut()
                     .ok_or_else(|| String::from("missing raw sample"))?;
-                *raw_sample.user_header_mut() = nonzero_hdr;
+                *raw_sample.user_header_mut() = WireShmHeader(nonzero_hdr);
                 orig_payload_addr = raw_sample.payload().as_ptr().addr();
             }
 
@@ -5286,7 +5288,7 @@ mod tests {
             let hist_svc = raw_node
                 .service_builder(&raw_hist_name)
                 .publish_subscribe::<[u8]>()
-                .user_header::<UProtocolShmHeader>()
+                .user_header::<WireShmHeader>()
                 .payload_alignment(align1)
                 .max_publishers(4)
                 .max_subscribers(8)
@@ -5327,7 +5329,8 @@ mod tests {
             let meta_u64 = u64::try_from(encoded_meta.len()).map_err(|_| String::from("u64"))?;
             let payload_u64 =
                 u64::try_from(stale_payload.len()).map_err(|_| String::from("u64"))?;
-            *sample.user_header_mut() = UProtocolShmHeader::new(meta_u64, meta_u64, payload_u64, 1);
+            *sample.user_header_mut() =
+                WireShmHeader(UProtocolShmHeader::new(meta_u64, meta_u64, payload_u64, 1));
             let _ = sample.send().map_err(|_| String::from("send hist"))?;
 
             // Both subscriber and publisher MUST fail closed when `history_size != 0`.
@@ -5348,7 +5351,7 @@ mod tests {
             let _zero_svc = raw_node
                 .service_builder(&raw_zero_name)
                 .publish_subscribe::<[u8]>()
-                .user_header::<UProtocolShmHeader>()
+                .user_header::<WireShmHeader>()
                 .payload_alignment(align1)
                 .max_publishers(4)
                 .max_subscribers(8)

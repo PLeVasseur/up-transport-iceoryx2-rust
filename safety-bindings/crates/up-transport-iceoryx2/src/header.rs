@@ -49,14 +49,8 @@ const ALIGNMENT_MAX: usize = 1usize << (usize::BITS - 1);
 /// `v0` carries no in-hop CRC, encoding ID, or wire sequence number: payload encoding lives in
 /// serialized wire metadata, protected routes rely on E2E Profile 1 CRC-64/XZ over the E2E header
 /// and payload, and sender-local monotonic telemetry remains local to the publisher.
-// SAFETY: `#[derive(ZeroCopySend)]` emits `unsafe impl ZeroCopySend` for this `#[repr(C)]`
-// struct. Compile-time assertions below enforce exact size 40, alignment 8, zero implicit
-// padding (sum of primitive field sizes equals struct size), and fixed offsets. Every field is
-// a plain unsigned integer or byte array with no pointers, references, or heap indirection.
-#[allow(unsafe_code)]
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ZeroCopySend)]
-#[type_name("uprotocol.shm.UProtocolShmHeader.v0")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct UProtocolShmHeader {
     /// Header layout version ([`UP_SHM_VERSION`], must be `0`).
     pub version: u8,
@@ -91,6 +85,30 @@ const _: () = assert!(core::mem::offset_of!(UProtocolShmHeader, metadata_len) ==
 const _: () = assert!(core::mem::offset_of!(UProtocolShmHeader, payload_offset) == 16);
 const _: () = assert!(core::mem::offset_of!(UProtocolShmHeader, payload_len) == 24);
 const _: () = assert!(core::mem::offset_of!(UProtocolShmHeader, alignment) == 32);
+
+/// Crate-private wire wrapper around [`UProtocolShmHeader`] implementing
+/// `iceoryx2::prelude::ZeroCopySend` so middleware traits never leak into the public API.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct WireShmHeader(pub(crate) UProtocolShmHeader);
+
+const _: () = assert!(
+    core::mem::size_of::<WireShmHeader>() == HEADER_SIZE
+        && core::mem::align_of::<WireShmHeader>() == HEADER_ALIGN
+        && core::mem::size_of::<WireShmHeader>() == core::mem::size_of::<UProtocolShmHeader>()
+        && core::mem::align_of::<WireShmHeader>() == core::mem::align_of::<UProtocolShmHeader>()
+);
+
+// SAFETY: `WireShmHeader` is `#[repr(transparent)]` over padding-free `#[repr(C)]`
+// `UProtocolShmHeader` (exact size 40, alignment 8, plain unsigned integer and byte-array fields
+// with no pointers, references, handles, or heap indirection) and registers
+// `type_name() == UP_SHM_HEADER_TYPE_NAME` (`"uprotocol.shm.UProtocolShmHeader.v0"`).
+#[allow(unsafe_code)]
+unsafe impl ZeroCopySend for WireShmHeader {
+    unsafe fn type_name() -> &'static str {
+        UP_SHM_HEADER_TYPE_NAME
+    }
+}
 
 /// Subscriber-side atomic byte cell matching `u8`'s exact `iceoryx2` `TypeDetail`.
 ///
@@ -536,16 +554,18 @@ mod tests {
     fn header_layout_invariants_and_type_name_hold() {
         assert_eq!(core::mem::size_of::<UProtocolShmHeader>(), HEADER_SIZE);
         assert_eq!(core::mem::align_of::<UProtocolShmHeader>(), HEADER_ALIGN);
+        assert_eq!(core::mem::size_of::<WireShmHeader>(), HEADER_SIZE);
+        assert_eq!(core::mem::align_of::<WireShmHeader>(), HEADER_ALIGN);
         assert_eq!(UP_SHM_VERSION, 0);
         assert_eq!(
             UP_SHM_HEADER_TYPE_NAME,
             "uprotocol.shm.UProtocolShmHeader.v0"
         );
-        // SAFETY: `ZeroCopySend::type_name` returns a static string literal emitted by the
-        // `#[type_name(...)]` derive attribute on `UProtocolShmHeader`.
+        // SAFETY: `ZeroCopySend::type_name` returns the static `UP_SHM_HEADER_TYPE_NAME` literal
+        // implemented on crate-private `WireShmHeader`.
         #[allow(unsafe_code)]
-        let derived_name = unsafe { <UProtocolShmHeader as ZeroCopySend>::type_name() };
-        assert_eq!(derived_name, UP_SHM_HEADER_TYPE_NAME);
+        let wire_name = unsafe { <WireShmHeader as ZeroCopySend>::type_name() };
+        assert_eq!(wire_name, UP_SHM_HEADER_TYPE_NAME);
     }
 
     #[test]
@@ -568,25 +588,33 @@ mod tests {
             core::mem::align_of::<AtomicShmHeader>(),
             core::mem::align_of::<UProtocolShmHeader>()
         );
+        assert_eq!(
+            core::mem::size_of::<WireShmHeader>(),
+            core::mem::size_of::<UProtocolShmHeader>()
+        );
+        assert_eq!(
+            core::mem::align_of::<WireShmHeader>(),
+            core::mem::align_of::<UProtocolShmHeader>()
+        );
 
         // SAFETY: `ZeroCopySend::type_name` returns a static string literal for these types.
         #[allow(unsafe_code)]
-        let (atomic_byte_name, atomic_hdr_name, plain_hdr_name) = unsafe {
+        let (atomic_byte_name, atomic_hdr_name, wire_hdr_name) = unsafe {
             (
                 <AtomicByte as ZeroCopySend>::type_name(),
                 <AtomicShmHeader as ZeroCopySend>::type_name(),
-                <UProtocolShmHeader as ZeroCopySend>::type_name(),
+                <WireShmHeader as ZeroCopySend>::type_name(),
             )
         };
         assert_eq!(atomic_byte_name, "u8");
-        assert_eq!(atomic_hdr_name, plain_hdr_name);
+        assert_eq!(atomic_hdr_name, wire_hdr_name);
         assert_eq!(
             TypeDetail::new::<AtomicByte>(TypeVariant::Dynamic),
             TypeDetail::new::<u8>(TypeVariant::Dynamic)
         );
         assert_eq!(
             TypeDetail::new::<AtomicShmHeader>(TypeVariant::FixedSize),
-            TypeDetail::new::<UProtocolShmHeader>(TypeVariant::FixedSize)
+            TypeDetail::new::<WireShmHeader>(TypeVariant::FixedSize)
         );
 
         let sample_hdr = UProtocolShmHeader::new(37, 48, 96, 16);

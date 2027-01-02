@@ -20,7 +20,7 @@ Safety-only Eclipse uProtocol shared-memory transport binding over exact-pinned 
 
 ## Architecture and Layout
 
-- `safety-bindings/crates/up-transport-iceoryx2/`: Edition 2021 (`rust-version = "1.89"`), `no_std` library crate with `deny(unsafe_code)` (narrowly scoped `#[allow(unsafe_code)]` only for `ZeroCopySend` on `UProtocolShmHeader` / `AtomicByte` / `AtomicShmHeader`, audited `core::ptr::write_volatile` unsent-slot scrubbing, and `atomic_copy_out` / `Held` slice construction in `transport.rs`, zero `extern crate alloc;` in crate code, zero re-exports of `iceoryx2`).
+- `safety-bindings/crates/up-transport-iceoryx2/`: Edition 2021 (`rust-version = "1.89"`), `no_std` library crate with `deny(unsafe_code)` (narrowly scoped `#[allow(unsafe_code)]` only for `ZeroCopySend` on crate-private `WireShmHeader` / `AtomicByte` / `AtomicShmHeader`, audited `core::ptr::write_volatile` unsent-slot scrubbing, and `atomic_copy_out` / `Held` slice construction in `transport.rs`, zero `extern crate alloc;` in crate code, zero re-exports of `iceoryx2`).
 - Public surface is narrowed strictly to route/service setup (`RouteLimits`, `ShmServiceConfig`), the `v0` header/error vocabulary (`UProtocolShmHeader`, `ValidatedFrameLayout`, `FrameError`, `TransportError`), and the trait adapters (`Iceoryx2ShmPublisher` implementing `up_core::Tx` and `Iceoryx2ShmSubscriber` implementing `up_core::Rx`).
 - `safety-bindings/rust-toolchain.toml`: exact toolchain pin `1.100.1`.
 - `verification/diagnostics/shm-smoke/`: standalone unpublished Edition 2024 diagnostic workspace containing a diagnostic `WireCodec`, the `up-iox2-bench` CLI helper, and multi-process OS + `/dev/shm` integration tests (`tests/two_process_shm.rs`, `tests/unsent_scrub.rs`).
@@ -28,7 +28,7 @@ Safety-only Eclipse uProtocol shared-memory transport binding over exact-pinned 
 
 ### `UProtocolShmHeader` Wire Layout (`v0`)
 
-40-byte, 8-byte-aligned `#[repr(C)]` native-order user header conforming to `UPProtocol.Spec.Transport.Iceoryx2` (`up-l1/bindings/iceoryx2.adoc` `dsn~up-transport-iceoryx2-header-version~1`), registered with exact `#[type_name("uprotocol.shm.UProtocolShmHeader.v0")]` (distinct from retired `.v1` / `UPS1` so `iceoryx2 0.11.0` rejects incompatible peers at service open time). Compile-time assertions enforce `size_of == 40`, `align_of == 8`, zero implicit padding, and exact field offsets:
+40-byte, 8-byte-aligned `#[repr(C)]` native-order user header conforming to `UPProtocol.Spec.Transport.Iceoryx2` (`up-l1/bindings/iceoryx2.adoc` `dsn~up-transport-iceoryx2-header-version~1`), registered via crate-private `WireShmHeader` with exact `type_name = "uprotocol.shm.UProtocolShmHeader.v0"` (distinct from retired `.v1` / `UPS1` so `iceoryx2 0.11.0` rejects incompatible peers at service open time). Compile-time assertions enforce `size_of == 40`, `align_of == 8`, zero implicit padding, and exact field offsets:
 
 | Offset | Size | Field | Description |
 | --- | --- | --- | --- |

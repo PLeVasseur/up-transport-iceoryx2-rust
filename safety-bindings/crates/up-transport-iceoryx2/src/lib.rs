@@ -82,7 +82,8 @@
 //!   requires constructing a fresh [`Iceoryx2ShmSubscriber`] with a fresh
 //!   [`up_core::frame::TransportOrigin`].
 //! - [`UProtocolShmHeader`] implements the `v0` 40-byte native header layout
-//!   (`#[type_name("uprotocol.shm.UProtocolShmHeader.v0")]`) with no in-hop CRC, no encoding ID,
+//!   (registered via crate-private `WireShmHeader` with `type_name = "uprotocol.shm.UProtocolShmHeader.v0"`,
+//!   keeping `iceoryx2::prelude::ZeroCopySend` out of the public API) with no in-hop CRC, no encoding ID,
 //!   and no wire sequence counter. Accepted residual: random in-hop corruption of Plain payloads
 //!   or non-source outer metadata is not detected by this SHM binding; protected routes rely on
 //!   E2E Profile 1 CRC-64/XZ over the E2E header and payload, payload encoding lives in wire
