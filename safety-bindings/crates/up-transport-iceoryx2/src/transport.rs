@@ -1876,12 +1876,12 @@ where
         // Check 0: header storage extent and 8-byte alignment, followed by a single atomic
         // 40-byte copy-out via `AtomicShmHeader::snapshot_bytes` (`AtomicU8::load(Relaxed)` +
         // `fence(Acquire)`). Never constructs `&UProtocolShmHeader` or `&[u8]` over shared memory.
-        let raw_header = {
+        let (header_base, raw_header) = {
             let header_ref: &AtomicShmHeader = sample.user_header();
             let header_base = core::ptr::from_ref(header_ref).addr();
             UProtocolShmHeader::validate_header_storage(header_base, crate::header::HEADER_SIZE)
                 .map_err(|_| UStatusCode::DATA_LOSS)?;
-            header_ref.snapshot_bytes()
+            (header_base, header_ref.snapshot_bytes())
         };
         let header = UProtocolShmHeader::from_native_bytes(&raw_header)
             .map_err(|_| UStatusCode::DATA_LOSS)?;
@@ -1940,6 +1940,16 @@ where
         {
             return Err(UStatusCode::DATA_LOSS);
         }
+
+        // Post-Check-7 mapped bounds and disjointness check (`strictMapped`):
+        // checked `header_base + HEADER_SIZE`, checked `region_base + region_len`, and half-open
+        // disjointness between header and byte region.
+        UProtocolShmHeader::validate_mapped_bounds_and_disjoint(
+            header_base,
+            region_base,
+            region_len,
+        )
+        .map_err(|_| UStatusCode::DATA_LOSS)?;
 
         let mut raw_meta = [0u8; MAX_META];
         let dst_meta = raw_meta

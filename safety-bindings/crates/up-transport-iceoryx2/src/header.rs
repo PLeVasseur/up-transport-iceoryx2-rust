@@ -431,6 +431,30 @@ impl UProtocolShmHeader {
         Ok(())
     }
 
+    /// Validates post-Check-7 mapped bounds and half-open disjointness matching `v0.12.4`
+    /// `strictMapped`:
+    /// - checked `header_base + HEADER_SIZE`,
+    /// - checked `region_base + slice_len`,
+    /// - half-open disjointness between `[header_base, header_base + HEADER_SIZE)` and
+    ///   `[region_base, region_base + slice_len)`.
+    pub(crate) fn validate_mapped_bounds_and_disjoint(
+        header_base: usize,
+        region_base: usize,
+        slice_len: usize,
+    ) -> Result<(), FrameError> {
+        let header_end = header_base
+            .checked_add(HEADER_SIZE)
+            .ok_or(FrameError::AddressOverflow)?;
+        let region_end = region_base
+            .checked_add(slice_len)
+            .ok_or(FrameError::AddressOverflow)?;
+        if header_end <= region_base || region_end <= header_base {
+            Ok(())
+        } else {
+            Err(FrameError::AddressOverflow)
+        }
+    }
+
     /// Validates all `v0` header fields, route bounds, and offset alignment assuming the byte
     /// region starts at an address aligned to `self.alignment` (`payload_offset % alignment == 0`).
     ///
@@ -473,6 +497,7 @@ impl UProtocolShmHeader {
         let raw_elements = u64::try_from(slice_len).map_err(|_| FrameError::WidthExceeded)?;
         let (layout, _) = self.validate_header_and_extent_raw(raw_elements, limits)?;
         Self::validate_mapped_address(region_base, layout)?;
+        Self::validate_mapped_bounds_and_disjoint(header_base, region_base, slice_len)?;
         Ok(layout)
     }
 
@@ -493,6 +518,7 @@ impl UProtocolShmHeader {
         let raw_elements = u64::try_from(slice_len).map_err(|_| FrameError::WidthExceeded)?;
         let (layout, _) = header.validate_header_and_extent_raw(raw_elements, limits)?;
         Self::validate_mapped_address(region_base, layout)?;
+        Self::validate_mapped_bounds_and_disjoint(header_base, region_base, slice_len)?;
         Ok((header, layout))
     }
 }
@@ -1088,6 +1114,199 @@ mod tests {
         assert_eq!(
             hdr_16.validate_layout(22, &zero_meta_limits),
             Err(FrameError::WidthExceeded)
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn post_check7_mapped_bounds_and_disjointness_checks() -> Result<(), FrameError> {
+        let limits = limits_align_16();
+        let valid = UProtocolShmHeader::new(5, 16, 6, 16);
+        let valid_bytes = valid.to_native_bytes();
+
+        // Check 0 stays at `HEADER_SIZE - 1`: `usize::MAX - 39` is 8-aligned and passes Check 0,
+        // so a bad version fails at Check 1 (`UnsupportedVersion`) rather than Check 0.
+        let mut bad_ver = valid;
+        bad_ver.version = 1;
+        let bad_ver_bytes = bad_ver.to_native_bytes();
+        assert_eq!(
+            bad_ver.validate_mapped_layout(usize::MAX - 39, 0x2000, 22, &limits),
+            Err(FrameError::UnsupportedVersion { actual: 1 })
+        );
+        assert_eq!(
+            UProtocolShmHeader::validate_raw_frame(
+                usize::MAX - 39,
+                &bad_ver_bytes,
+                0x2000,
+                22,
+                &limits
+            ),
+            Err(FrameError::UnsupportedVersion { actual: 1 })
+        );
+
+        // `usize::MAX - 39` with a valid header passes Checks 0..7 and is rejected post-Check-7
+        // because `header_base + 40` overflows `usize`.
+        assert_eq!(
+            valid.validate_mapped_layout(usize::MAX - 39, 0x2000, 22, &limits),
+            Err(FrameError::AddressOverflow)
+        );
+        assert_eq!(
+            UProtocolShmHeader::validate_raw_frame(
+                usize::MAX - 39,
+                &valid_bytes,
+                0x2000,
+                22,
+                &limits
+            ),
+            Err(FrameError::AddressOverflow)
+        );
+
+        // `usize::MAX - 47` is the largest 8-aligned address with `header_base + 40 <= usize::MAX`
+        // and is accepted.
+        let accepted_max_47 = valid.validate_mapped_layout(usize::MAX - 47, 0x2000, 22, &limits)?;
+        assert_eq!(accepted_max_47.payload_end, 22);
+        let (raw_hdr_47, raw_layout_47) = UProtocolShmHeader::validate_raw_frame(
+            usize::MAX - 47,
+            &valid_bytes,
+            0x2000,
+            22,
+            &limits,
+        )?;
+        assert_eq!(raw_hdr_47, valid);
+        assert_eq!(raw_layout_47, accepted_max_47);
+
+        // Tail wrap WITH payload: `region_base = usize::MAX - 31` is 16-aligned; `payload_end = 22`
+        // passes Check 6b/7, `slice_len = 31` fits (`MAX`), `slice_len = 32` wraps post-Check-7.
+        let tail_base = usize::MAX - 31;
+        assert!(valid
+            .validate_mapped_layout(0x1000, tail_base, 31, &limits)
+            .is_ok());
+        assert!(UProtocolShmHeader::validate_raw_frame(
+            0x1000,
+            &valid_bytes,
+            tail_base,
+            31,
+            &limits
+        )
+        .is_ok());
+        assert_eq!(
+            valid.validate_mapped_layout(0x1000, tail_base, 32, &limits),
+            Err(FrameError::AddressOverflow)
+        );
+        assert_eq!(
+            UProtocolShmHeader::validate_raw_frame(0x1000, &valid_bytes, tail_base, 32, &limits),
+            Err(FrameError::AddressOverflow)
+        );
+
+        // Tail wrap WITHOUT payload (`payload_len = 0`): `payload_end = 16` passes Check 6b/7,
+        // `slice_len = 31` fits (`MAX`), `slice_len = 32` wraps post-Check-7.
+        let no_payload = UProtocolShmHeader::new(5, 16, 0, 16);
+        let no_payload_bytes = no_payload.to_native_bytes();
+        assert!(no_payload
+            .validate_mapped_layout(0x1000, tail_base, 31, &limits)
+            .is_ok());
+        assert!(UProtocolShmHeader::validate_raw_frame(
+            0x1000,
+            &no_payload_bytes,
+            tail_base,
+            31,
+            &limits
+        )
+        .is_ok());
+        assert_eq!(
+            no_payload.validate_mapped_layout(0x1000, tail_base, 32, &limits),
+            Err(FrameError::AddressOverflow)
+        );
+        assert_eq!(
+            UProtocolShmHeader::validate_raw_frame(
+                0x1000,
+                &no_payload_bytes,
+                tail_base,
+                32,
+                &limits
+            ),
+            Err(FrameError::AddressOverflow)
+        );
+
+        // Side 1 (header before region): `[0x2000, 0x2028)` touching `[0x2028, 0x2036)` accepted;
+        // 1-byte overlap `[0x2027, 0x2036)` rejected with `AddressOverflow` after Check 7 passes.
+        let touch_after_hdr = UProtocolShmHeader::new(5, 8, 6, 16);
+        let touch_after_bytes = touch_after_hdr.to_native_bytes();
+        assert!(touch_after_hdr
+            .validate_mapped_layout(0x2000, 0x2028, 14, &limits)
+            .is_ok());
+        assert!(UProtocolShmHeader::validate_raw_frame(
+            0x2000,
+            &touch_after_bytes,
+            0x2028,
+            14,
+            &limits
+        )
+        .is_ok());
+
+        let overlap_after_hdr = UProtocolShmHeader::new(5, 9, 6, 16);
+        let overlap_after_bytes = overlap_after_hdr.to_native_bytes();
+        assert_eq!(
+            overlap_after_hdr.validate_mapped_layout(0x2000, 0x2027, 15, &limits),
+            Err(FrameError::AddressOverflow)
+        );
+        assert_eq!(
+            UProtocolShmHeader::validate_raw_frame(
+                0x2000,
+                &overlap_after_bytes,
+                0x2027,
+                15,
+                &limits
+            ),
+            Err(FrameError::AddressOverflow)
+        );
+
+        // Side 2 (region before header): `[0x2020, 0x2040)` touching `[0x2040, 0x2068)` accepted
+        // (both exact payload and tail-extended); 1-byte overlap rejected on both tail and payload.
+        let touch_before_exact = UProtocolShmHeader::new(8, 16, 16, 16);
+        let touch_before_exact_bytes = touch_before_exact.to_native_bytes();
+        assert!(touch_before_exact
+            .validate_mapped_layout(0x2040, 0x2020, 32, &limits)
+            .is_ok());
+        assert!(UProtocolShmHeader::validate_raw_frame(
+            0x2040,
+            &touch_before_exact_bytes,
+            0x2020,
+            32,
+            &limits
+        )
+        .is_ok());
+        assert!(valid
+            .validate_mapped_layout(0x2040, 0x2020, 32, &limits)
+            .is_ok());
+
+        // 1-byte overlap via tail byte (`[0x2020, 0x2041)` vs `[0x2040, 0x2068)`).
+        assert_eq!(
+            valid.validate_mapped_layout(0x2040, 0x2020, 33, &limits),
+            Err(FrameError::AddressOverflow)
+        );
+        assert_eq!(
+            UProtocolShmHeader::validate_raw_frame(0x2040, &valid_bytes, 0x2020, 33, &limits),
+            Err(FrameError::AddressOverflow)
+        );
+
+        // 1-byte overlap via payload byte (`[0x2021, 0x2041)` with 16-aligned payload at `0x2030`).
+        let overlap_before_payload = UProtocolShmHeader::new(5, 15, 16, 16);
+        let overlap_before_payload_bytes = overlap_before_payload.to_native_bytes();
+        assert_eq!(
+            overlap_before_payload.validate_mapped_layout(0x2040, 0x2021, 32, &limits),
+            Err(FrameError::AddressOverflow)
+        );
+        assert_eq!(
+            UProtocolShmHeader::validate_raw_frame(
+                0x2040,
+                &overlap_before_payload_bytes,
+                0x2021,
+                32,
+                &limits
+            ),
+            Err(FrameError::AddressOverflow)
         );
 
         Ok(())

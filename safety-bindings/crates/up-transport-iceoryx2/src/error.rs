@@ -78,7 +78,8 @@ pub enum FrameError {
         /// Actual byte slice length reported by the transport.
         slice_len: usize,
     },
-    /// Check 6: `region_base + payload_offset + payload_len` overflowed the target address space.
+    /// Check 6 / post-Check-7: mapped header or byte-region extent overflowed the target address
+    /// space, or the mapped header and byte-region extents overlap.
     AddressOverflow,
     /// Check 7: `region_base` is null, `region_base + payload_offset` is null, or
     /// `(region_base + payload_offset) % alignment != 0`.
